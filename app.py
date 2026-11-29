@@ -176,6 +176,23 @@ def run_analysis(
     }
 
 
+def format_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Return/Volatility as %, Sharpe as a plain ratio."""
+    out = df.copy()
+    out["Return"] = out["Return"].map("{:.1%}".format)
+    out["Volatility"] = out["Volatility"].map("{:.1%}".format)
+    out["Sharpe"] = out["Sharpe"].map("{:.2f}".format)
+    return out
+
+
+def format_weights(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for c in ["Current", "Min Variance", "Max Sharpe"]:
+        out[c] = out[c].map("{:.1%}".format)
+    out["Rebalance to Max Sharpe ($)"] = out["Rebalance to Max Sharpe ($)"].map(lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}")
+    return out
+
+
 def plot_results(res: dict, save: bool = False):
     """Efficient frontier chart in dark mode with light, readable text."""
     import matplotlib.pyplot as plt
@@ -215,8 +232,11 @@ def plot_results(res: dict, save: bool = False):
             ax.annotate(t, (vol, res["mu"][t]), fontsize=9, color=TEXT,
                         xytext=(5, 5), textcoords="offset points")
 
-        ax.set_xlabel("Annualised volatility")
-        ax.set_ylabel("Annualised return")
+        from matplotlib.ticker import PercentFormatter
+        ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+        ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+        ax.set_xlabel("Annualised volatility (%)")
+        ax.set_ylabel("Annualised return (%)")
         ax.set_title("Modern Portfolio Theory: Efficient Frontier", fontsize=14, pad=12)
         ax.grid(alpha=0.5)
         leg = ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="best")
@@ -239,9 +259,8 @@ def main():
     a = p.parse_args()
 
     res = run_analysis(a.portfolio, a.years, a.rf, a.max_weight)
-    pd.options.display.float_format = "{:,.4f}".format
-    print("\n=== Portfolio comparison ===\n", res["summary"])
-    print("\n=== Weights ===\n", res["weights"])
+    print("\n=== Portfolio comparison ===\n", format_summary(res["summary"]))
+    print("\n=== Weights ===\n", format_weights(res["weights"]))
     print("\n=== Correlation ===\n", res["corr"].round(2))
 
     if a.save:
@@ -310,7 +329,8 @@ def run_streamlit():
         st.stop()
 
     st.subheader("Current vs optimised portfolios")
-    st.dataframe(res["summary"].style.format("{:.3f}"), width="stretch")
+    st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                 width="stretch")
 
     left, right = st.columns([3, 2])
     with left:
@@ -319,7 +339,7 @@ def run_streamlit():
         st.markdown("**Weights and suggested rebalance**")
         st.dataframe(
             res["weights"].style.format({"Current": "{:.1%}", "Min Variance": "{:.1%}",
-                                         "Max Sharpe": "{:.1%}", "Rebalance to Max Sharpe ($)": "${:,.0f}"}),
+                                         "Max Sharpe": "{:.1%}", "Rebalance to Max Sharpe ($)": lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"}),
             width="stretch",
         )
 
