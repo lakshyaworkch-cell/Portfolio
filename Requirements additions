@@ -1,6 +1,0 @@
-# Add these to your existing requirements.txt (skip any you already have)
-numpy
-pandas
-scipy
-matplotlib
-yfinance
