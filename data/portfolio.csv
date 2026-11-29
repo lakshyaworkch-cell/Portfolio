@@ -1,1 +1,11 @@
-
+ticker,company,shares,purchase_price,current_price
+AAPL,Apple,281,176.53,358.54
+AMZN,Amazon,90,143.45,254.12
+DAL,Delta,35,39.29,84.82
+DELL,Dell,60,93.24,316.96
+GOOGL,Alphabet,30,123.41,274.96
+GS,Goldman Sachs,20,314.89,812.87
+KO,Coca-Cola,100,93.21,97.40
+MA,Mastercard,10,376.31,666.96
+META,Meta,20,201.08,628.96
+PANW,Palo Alto,60,81.34,366.76
