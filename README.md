@@ -3,11 +3,11 @@
 ## Structure
 ```
 .
-├── app.py                  # your existing app
-├── requirements.txt        # your existing file (+ see requirements_additions.txt)
+├── app.py                  # existing app
+├── requirements.txt
 ├── mpt_analysis.py         # Modern Portfolio Theory module
 └── data/
-    └── portfolio.csv       # your holdings: edit this, not the code
+    └── portfolio.csv       # holdings: edit this, not the code
 ```
 
 ## Run
