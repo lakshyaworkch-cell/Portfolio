@@ -1,232 +1,66 @@
-"""
-Modern Portfolio Theory (MPT) analysis.
+"""Streamlit front end for the MPT analysis. Run: streamlit run app.py"""
+import io
 
-Reads holdings from data/portfolio.csv (no hardcoded portfolio), pulls historical
-prices, and computes:
-  - annualised returns, volatility, covariance and correlation
-  - your current portfolio's risk/return/Sharpe
-  - minimum-variance and maximum-Sharpe (tangency) portfolios (long-only)
-  - the efficient frontier + Monte Carlo random portfolios
-  - suggested rebalancing vs. your current weights
-
-Usage:
-    python mpt_analysis.py
-    python mpt_analysis.py --years 5 --rf 0.04 --max-weight 0.30 --save
-
-Import from app.py:
-    from mpt_analysis import run_analysis
-    results = run_analysis()
-"""
-from __future__ import annotations
-
-import argparse
-from pathlib import Path
-
-import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
+import streamlit as st
 
-TRADING_DAYS = 252
-DEFAULT_PORTFOLIO = Path(__file__).parent / "data" / "portfolio.csv"
+from mpt_analysis import DEFAULT_PORTFOLIO, fetch_returns, load_portfolio, plot_results, run_analysis
 
+st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
+st.title("Portfolio Analysis: Modern Portfolio Theory")
 
-# --------------------------------------------------------------------------- #
-# Data
-# --------------------------------------------------------------------------- #
-def load_portfolio(path: str | Path = DEFAULT_PORTFOLIO) -> pd.DataFrame:
-    """Load holdings and compute market value, weight and gain per position."""
-    df = pd.read_csv(path)
-    df["ticker"] = df["ticker"].str.strip().str.upper()
-    df["market_value"] = df["shares"] * df["current_price"]
-    df["cost_basis"] = df["shares"] * df["purchase_price"]
-    df["gain"] = df["market_value"] - df["cost_basis"]
-    df["gain_pct"] = df["gain"] / df["cost_basis"]
-    df["weight"] = df["market_value"] / df["market_value"].sum()
-    return df.set_index("ticker")
+# ---- Sidebar controls ----
+st.sidebar.header("Settings")
+years = st.sidebar.slider("Years of history", 1, 10, 5)
+rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
+max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
+upload = st.sidebar.file_uploader("Use a different portfolio CSV (optional)", type="csv")
 
 
-def fetch_returns(tickers: list[str], years: int = 5) -> pd.DataFrame:
-    """Download adjusted close prices and return daily simple returns."""
-    import yfinance as yf
-
-    prices = yf.download(
-        tickers, period=f"{years}y", auto_adjust=True, progress=False
-    )["Close"]
-    if isinstance(prices, pd.Series):
-        prices = prices.to_frame(tickers[0])
-    prices = prices[tickers].dropna(how="all").ffill().dropna()
-    return prices.pct_change().dropna()
+def source():
+    # fresh file-like object each call, since reading consumes it
+    return io.BytesIO(upload.getvalue()) if upload else DEFAULT_PORTFOLIO
 
 
-# --------------------------------------------------------------------------- #
-# Core MPT maths
-# --------------------------------------------------------------------------- #
-def annual_stats(returns: pd.DataFrame) -> tuple[pd.Series, pd.DataFrame]:
-    mu = returns.mean() * TRADING_DAYS
-    cov = returns.cov() * TRADING_DAYS
-    return mu, cov
+@st.cache_data(show_spinner="Downloading price history...")
+def get_returns(tickers: tuple, years: int) -> pd.DataFrame:
+    return fetch_returns(list(tickers), years)
 
 
-def portfolio_perf(w: np.ndarray, mu: pd.Series, cov: pd.DataFrame, rf: float):
-    ret = float(w @ mu.values)
-    vol = float(np.sqrt(w @ cov.values @ w))
-    sharpe = (ret - rf) / vol if vol > 0 else np.nan
-    return ret, vol, sharpe
+holdings = load_portfolio(source())
+returns = get_returns(tuple(holdings.index), years)
+res = run_analysis(source(), years, rf, max_w, returns=returns)
 
+# ---- Holdings ----
+st.subheader("Holdings")
+c1, c2, c3 = st.columns(3)
+c1.metric("Market value", f"${holdings['market_value'].sum():,.0f}")
+c2.metric("Total gain", f"${holdings['gain'].sum():,.0f}")
+c3.metric("Largest position", f"{holdings['weight'].idxmax()} ({holdings['weight'].max():.0%})")
+st.dataframe(
+    holdings[["company", "shares", "purchase_price", "current_price", "market_value", "gain_pct", "weight"]]
+    .style.format({"purchase_price": "${:,.2f}", "current_price": "${:,.2f}", "market_value": "${:,.0f}",
+                   "gain_pct": "{:.0%}", "weight": "{:.1%}"}),
+    use_container_width=True,
+)
 
-def _optimise(objective, n, bounds, constraints, w0=None):
-    w0 = np.repeat(1 / n, n) if w0 is None else w0
-    res = minimize(
-        objective, w0, method="SLSQP", bounds=bounds, constraints=constraints,
-        options={"maxiter": 1000, "ftol": 1e-12},
-    )
-    if not res.success:
-        raise RuntimeError(f"Optimisation failed: {res.message}")
-    return res.x
+# ---- MPT results ----
+st.subheader("Current vs optimised portfolios")
+st.dataframe(res["summary"].style.format("{:.3f}"), use_container_width=True)
 
-
-def min_variance(mu, cov, max_weight=1.0):
-    n = len(mu)
-    return _optimise(
-        lambda w: w @ cov.values @ w, n, [(0, max_weight)] * n,
-        [{"type": "eq", "fun": lambda w: w.sum() - 1}],
+left, right = st.columns([3, 2])
+with left:
+    st.pyplot(plot_results(res))
+with right:
+    st.markdown("**Weights and suggested rebalance**")
+    st.dataframe(
+        res["weights"].style.format({"Current": "{:.1%}", "Min Variance": "{:.1%}",
+                                     "Max Sharpe": "{:.1%}", "Rebalance to Max Sharpe ($)": "${:,.0f}"}),
+        use_container_width=True,
     )
 
+st.subheader("Correlation matrix")
+st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
+             use_container_width=True)
 
-def max_sharpe(mu, cov, rf, max_weight=1.0):
-    n = len(mu)
-    return _optimise(
-        lambda w: -portfolio_perf(w, mu, cov, rf)[2], n, [(0, max_weight)] * n,
-        [{"type": "eq", "fun": lambda w: w.sum() - 1}],
-    )
-
-
-def efficient_frontier(mu, cov, max_weight=1.0, points=40) -> pd.DataFrame:
-    n = len(mu)
-    w_min = min_variance(mu, cov, max_weight)
-    lo = float(w_min @ mu.values)
-    hi = float(mu.max()) if max_weight >= 1 else lo + (mu.max() - lo) * 0.9
-    rows = []
-    for target in np.linspace(lo, hi, points):
-        cons = [
-            {"type": "eq", "fun": lambda w: w.sum() - 1},
-            {"type": "eq", "fun": lambda w, t=target: w @ mu.values - t},
-        ]
-        try:
-            w = _optimise(lambda w: w @ cov.values @ w, n, [(0, max_weight)] * n, cons, w_min)
-        except RuntimeError:
-            continue
-        rows.append({"return": target, "volatility": float(np.sqrt(w @ cov.values @ w))})
-    return pd.DataFrame(rows)
-
-
-def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    w = rng.dirichlet(np.ones(len(mu)), n_sims)
-    ret = w @ mu.values
-    vol = np.sqrt(np.einsum("ij,jk,ik->i", w, cov.values, w))
-    return pd.DataFrame({"return": ret, "volatility": vol, "sharpe": (ret - rf) / vol})
-
-
-# --------------------------------------------------------------------------- #
-# Orchestration
-# --------------------------------------------------------------------------- #
-def run_analysis(
-    portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None
-) -> dict:
-    holdings = load_portfolio(portfolio_path)
-    tickers = holdings.index.tolist()
-    if returns is None:
-        returns = fetch_returns(tickers, years)
-    mu, cov = annual_stats(returns[tickers])
-
-    w_cur = holdings["weight"].reindex(tickers).values
-    w_min = min_variance(mu, cov, max_weight)
-    w_sharpe = max_sharpe(mu, cov, rf, max_weight)
-
-    summary = pd.DataFrame(
-        {
-            "Current": portfolio_perf(w_cur, mu, cov, rf),
-            "Min Variance": portfolio_perf(w_min, mu, cov, rf),
-            "Max Sharpe": portfolio_perf(w_sharpe, mu, cov, rf),
-        },
-        index=["Return", "Volatility", "Sharpe"],
-    ).T
-
-    weights = pd.DataFrame(
-        {"Current": w_cur, "Min Variance": w_min, "Max Sharpe": w_sharpe}, index=tickers
-    )
-    total_value = holdings["market_value"].sum()
-    weights["Rebalance to Max Sharpe ($)"] = (weights["Max Sharpe"] - weights["Current"]) * total_value
-
-    return {
-        "holdings": holdings,
-        "returns": returns,
-        "mu": mu,
-        "cov": cov,
-        "corr": returns[tickers].corr(),
-        "summary": summary,
-        "weights": weights,
-        "frontier": efficient_frontier(mu, cov, max_weight),
-        "random": random_portfolios(mu, cov, rf),
-        "rf": rf,
-    }
-
-
-def plot_results(res: dict, save: bool = False):
-    import matplotlib.pyplot as plt
-
-    fig, ax = plt.subplots(figsize=(10, 6.5))
-    r = res["random"]
-    sc = ax.scatter(r["volatility"], r["return"], c=r["sharpe"], cmap="viridis", s=6, alpha=0.5)
-    fig.colorbar(sc, label="Sharpe ratio")
-    f = res["frontier"]
-    ax.plot(f["volatility"], f["return"], "r-", lw=2, label="Efficient frontier")
-
-    s = res["summary"]
-    for name, marker, colour in [("Current", "o", "black"), ("Min Variance", "D", "blue"), ("Max Sharpe", "*", "gold")]:
-        ax.scatter(s.loc[name, "Volatility"], s.loc[name, "Return"], marker=marker,
-                   c=colour, s=220 if marker == "*" else 90, edgecolors="k", label=name, zorder=5)
-    for t in res["mu"].index:
-        vol = np.sqrt(res["cov"].loc[t, t])
-        ax.scatter(vol, res["mu"][t], marker="x", c="grey")
-        ax.annotate(t, (vol, res["mu"][t]), fontsize=8, xytext=(4, 4), textcoords="offset points")
-
-    ax.set_xlabel("Annualised volatility")
-    ax.set_ylabel("Annualised return")
-    ax.set_title("Modern Portfolio Theory: Efficient Frontier")
-    ax.legend()
-    ax.grid(alpha=0.3)
-    fig.tight_layout()
-    if save:
-        Path("outputs").mkdir(exist_ok=True)
-        fig.savefig("outputs/efficient_frontier.png", dpi=150)
-    return fig
-
-
-def main():
-    p = argparse.ArgumentParser(description="MPT portfolio analysis")
-    p.add_argument("--portfolio", default=str(DEFAULT_PORTFOLIO))
-    p.add_argument("--years", type=int, default=5)
-    p.add_argument("--rf", type=float, default=0.04, help="annual risk-free rate")
-    p.add_argument("--max-weight", type=float, default=1.0, help="cap per stock, e.g. 0.30")
-    p.add_argument("--save", action="store_true", help="save chart + CSVs to outputs/")
-    a = p.parse_args()
-
-    res = run_analysis(a.portfolio, a.years, a.rf, a.max_weight)
-    pd.options.display.float_format = "{:,.4f}".format
-    print("\n=== Portfolio comparison ===\n", res["summary"])
-    print("\n=== Weights ===\n", res["weights"])
-    print("\n=== Correlation ===\n", res["corr"].round(2))
-
-    if a.save:
-        Path("outputs").mkdir(exist_ok=True)
-        res["summary"].to_csv("outputs/summary.csv")
-        res["weights"].to_csv("outputs/weights.csv")
-    import matplotlib.pyplot as plt
-    plot_results(res, save=a.save)
-    plt.show()
-
-
-if __name__ == "__main__":
-    main()
+st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
