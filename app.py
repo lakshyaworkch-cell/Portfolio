@@ -267,16 +267,16 @@ def run_streamlit():
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
 
-    @st.cache_data(show_spinner="Downloading price history...")
-    def get_returns(tickers: tuple, yrs: int) -> pd.DataFrame:
-        return fetch_returns(list(tickers), yrs)
-
-    holdings = load_portfolio()
+    # ---- Step 1: portfolio file (shown first, needs no internet) ----
+    st.caption(f"Portfolio file: `{DEFAULT_PORTFOLIO}`")
+    if not DEFAULT_PORTFOLIO.exists():
+        st.error("data/portfolio.csv was not found. Create a folder named `data` next to app.py "
+                 "and put portfolio.csv inside it.")
+        st.stop()
     try:
-        returns = get_returns(tuple(holdings.index), years)
-        res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns)
+        holdings = load_portfolio()
     except Exception as e:
-        st.error(f"Could not run the analysis: {e}")
+        st.error(f"portfolio.csv could not be read (is it empty or missing columns?): {e}")
         st.stop()
 
     st.subheader("Holdings")
@@ -290,6 +290,24 @@ def run_streamlit():
                        "market_value": "${:,.0f}", "gain_pct": "{:.0%}", "weight": "{:.1%}"}),
         width="stretch",
     )
+
+    # ---- Step 2: price download + MPT (can be slow or fail; says so) ----
+    @st.cache_data(show_spinner=False, ttl=3600)
+    def get_returns(tickers: tuple, yrs: int) -> pd.DataFrame:
+        return fetch_returns(list(tickers), yrs)
+
+    try:
+        with st.spinner("Downloading price history from Yahoo Finance (can take up to a minute)..."):
+            returns = get_returns(tuple(holdings.index), years)
+        with st.spinner("Running optimisation..."):
+            res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns)
+    except Exception as e:
+        st.error("Price download or analysis failed. Holdings above are loaded from your CSV, "
+                 "but the MPT results need price history.")
+        st.exception(e)
+        st.info("Yahoo Finance sometimes rate-limits cloud servers. Wait a minute and use "
+                "**Rerun** from the menu (top right).")
+        st.stop()
 
     st.subheader("Current vs optimised portfolios")
     st.dataframe(res["summary"].style.format("{:.3f}"), width="stretch")
