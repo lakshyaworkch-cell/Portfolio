@@ -253,5 +253,73 @@ def main():
     plt.show()
 
 
-if __name__ == "__main__":
+# --------------------------------------------------------------------------- #
+# Streamlit page (used automatically when run with `streamlit run app.py`)
+# --------------------------------------------------------------------------- #
+def run_streamlit():
+    import streamlit as st
+
+    st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
+    st.title("Portfolio Analysis: Modern Portfolio Theory")
+
+    st.sidebar.header("Settings")
+    years = st.sidebar.slider("Years of history", 1, 10, 5)
+    rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
+    max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
+
+    @st.cache_data(show_spinner="Downloading price history...")
+    def get_returns(tickers: tuple, yrs: int) -> pd.DataFrame:
+        return fetch_returns(list(tickers), yrs)
+
+    holdings = load_portfolio()
+    try:
+        returns = get_returns(tuple(holdings.index), years)
+        res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns)
+    except Exception as e:
+        st.error(f"Could not run the analysis: {e}")
+        st.stop()
+
+    st.subheader("Holdings")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Market value", f"${holdings['market_value'].sum():,.0f}")
+    c2.metric("Total gain", f"${holdings['gain'].sum():,.0f}")
+    c3.metric("Largest position", f"{holdings['weight'].idxmax()} ({holdings['weight'].max():.0%})")
+    st.dataframe(
+        holdings[["company", "shares", "purchase_price", "current_price", "market_value", "gain_pct", "weight"]]
+        .style.format({"purchase_price": "${:,.2f}", "current_price": "${:,.2f}",
+                       "market_value": "${:,.0f}", "gain_pct": "{:.0%}", "weight": "{:.1%}"}),
+        width="stretch",
+    )
+
+    st.subheader("Current vs optimised portfolios")
+    st.dataframe(res["summary"].style.format("{:.3f}"), width="stretch")
+
+    left, right = st.columns([3, 2])
+    with left:
+        st.pyplot(plot_results(res))
+    with right:
+        st.markdown("**Weights and suggested rebalance**")
+        st.dataframe(
+            res["weights"].style.format({"Current": "{:.1%}", "Min Variance": "{:.1%}",
+                                         "Max Sharpe": "{:.1%}", "Rebalance to Max Sharpe ($)": "${:,.0f}"}),
+            width="stretch",
+        )
+
+    st.subheader("Correlation matrix")
+    st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
+                 width="stretch")
+    st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
+
+
+def _in_streamlit() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
+
+
+if _in_streamlit():
+    run_streamlit()
+elif __name__ == "__main__":
     main()
