@@ -344,32 +344,38 @@ def run_streamlit():
         width="stretch",
     )
 
-    # ---- Build your portfolio: add / remove stocks and set shares ----
+    # ---- Build your portfolio ----
     st.subheader("Build your portfolio")
-    st.caption("Add or remove stocks and set how many shares of each you hold. Each position is valued at the "
-               "latest price (shares x price) and the total is added up for you.")
-    remove = st.multiselect("Remove stocks", list(orig.index), key="remove")
-    raw = st.text_input("Add stocks: TICKER or TICKER:SHARES, separated by commas",
-                        placeholder="e.g. NVDA:25, MSFT:10  (shares default to 10 if left out)", key="add_raw")
+    st.caption("Add a stock with its number of shares. Change shares in the table, or tick Remove on any stock, "
+               "including ones you just added. Each position is valued at the latest price.")
+    st.session_state.setdefault("added", {})
 
-    new_qty, invalid, dup = {}, [], []
-    for seg in [x.strip() for x in re.split(r"[,;]+", raw.upper()) if x.strip()]:
-        m = re.fullmatch(r"([A-Z0-9.\-]{1,10})(?:[:\s]+(\d+(?:\.\d+)?))?", seg)
-        if not m:
-            invalid.append(seg)
-            continue
-        t, qty = m.group(1), float(m.group(2)) if m.group(2) else 10.0
-        if qty <= 0:
-            invalid.append(seg)
+    def add_stock():
+        t = st.session_state.get("new_ticker", "").strip().upper()
+        qty = float(st.session_state.get("new_qty", 10.0))
+        added_now = st.session_state["added"]
+        if not re.fullmatch(r"[A-Z0-9.\-]{1,10}", t):
+            st.session_state["add_msg"] = ("warning", "Enter a valid ticker, for example NVDA.")
         elif t in orig.index:
-            dup.append(t)
-        elif t not in new_qty:
-            new_qty[t] = qty
-    new = list(new_qty)
-    if invalid:
-        st.warning(f"Ignored: {', '.join(invalid)}. Use TICKER or TICKER:SHARES, separated by commas.")
-    if dup:
-        st.info(f"Already in your portfolio: {', '.join(dup)}. Change their shares in the table below.")
+            st.session_state["add_msg"] = ("info", f"{t} is already in your portfolio. Change its shares in the table below.")
+        elif t in added_now:
+            st.session_state["add_msg"] = ("info", f"{t} is already added. Change its shares or untick Remove in the table below.")
+        else:
+            added_now[t] = qty
+            st.session_state["new_ticker"] = ""
+
+    def clear_added():
+        st.session_state["added"] = {}
+
+    a1, a2, a3, a4 = st.columns([1.2, 1.2, 1, 3], vertical_alignment="bottom")
+    a1.text_input("Ticker", key="new_ticker", placeholder="e.g. NVDA", max_chars=10)
+    a2.number_input("Shares", min_value=1.0, value=10.0, step=1.0, format="%g", key="new_qty")
+    a3.button("Add stock", on_click=add_stock, key="add_btn")
+    if st.session_state["added"]:
+        a4.button("Clear added stocks", on_click=clear_added, key="clear_btn")
+    msg = st.session_state.pop("add_msg", None)
+    if msg:
+        getattr(st, msg[0])(msg[1])
 
     @st.cache_data(show_spinner=False, ttl=3600)
     def get_prices(tickers: tuple, yrs: int) -> pd.DataFrame:
@@ -377,7 +383,7 @@ def run_streamlit():
 
     try:
         with st.spinner("Downloading price history from Yahoo Finance (can take up to a minute)..."):
-            prices = get_prices(tuple(list(orig.index) + new), years)
+            prices = get_prices(tuple(list(orig.index) + list(st.session_state["added"])), years)
     except Exception as e:
         st.error("Price download failed, so the latest prices and MPT results can't be calculated.")
         st.exception(e)
@@ -385,77 +391,66 @@ def run_streamlit():
                 "**Rerun** from the menu (top right).")
         st.stop()
 
-    bad = [t for t in new if t not in prices.columns]
+    bad = [t for t in st.session_state["added"] if t not in prices.columns]
+    for t in bad:
+        st.session_state["added"].pop(t, None)
     if bad:
-        st.warning(f"No price data found for: {', '.join(bad)}. They were skipped.")
-    new = [t for t in new if t in prices.columns]
+        st.warning(f"No price data found for: {', '.join(bad)}. They were not added.")
     gone = [t for t in orig.index if t not in prices.columns]
     if gone:
         st.error(f"No price data came back for your holdings: {', '.join(gone)}. Try Rerun.")
         st.stop()
 
-    kept = [t for t in orig.index if t not in remove]
-    tickers = kept + new
-    if not tickers:
-        st.error("Your portfolio is empty. Un-remove a stock or add one.")
-        st.stop()
-
-    universe = list(orig.index) + new
-    returns = prices_to_returns(prices, universe)
-    if len(returns) < 60:
-        st.error("Not enough overlapping price history for these stocks. Try removing the newest one.")
-        st.stop()
-    span = (returns.index[-1] - returns.index[0]).days / 365.25
-    last_date = prices.ffill().index[-1]
-    latest = prices.ffill().iloc[-1]
-    st.caption(f"Latest prices are the last close on {last_date:%d %b %Y}. Analysis window: "
-               f"{returns.index[0]:%d %b %Y} to {returns.index[-1]:%d %b %Y} ({span:.1f} years), "
-               "the same for the original and your portfolio.")
-    if span < years - 0.5:
-        st.warning(f"The window is shorter than the {years} years you chose because one of the stocks "
-                   "has a shorter price history.")
+    added = dict(st.session_state["added"])
+    all_t = list(orig.index) + list(added)
+    prices_ff = prices.ffill()
+    latest = prices_ff.iloc[-1]
 
     def px(t):
         v = latest.get(t)
         return float(v) if v is not None and pd.notna(v) else float(orig.at[t, "current_price"])
 
-    price = pd.Series({t: px(t) for t in tickers})
-    company = pd.Series({t: orig.at[t, "company"] if t in orig.index else t for t in tickers})
-    purchase = pd.Series({t: orig.at[t, "purchase_price"] if t in orig.index else px(t) for t in tickers})
-    seed = pd.Series({t: float(orig.at[t, "shares"]) if t in orig.index else new_qty[t] for t in tickers})
+    price = pd.Series({t: px(t) for t in all_t})
+    company = pd.Series({t: orig.at[t, "company"] if t in orig.index else t for t in all_t})
+    purchase = pd.Series({t: orig.at[t, "purchase_price"] if t in orig.index else px(t) for t in all_t})
 
-    editor_df = pd.DataFrame({"Company": company, "Latest price ($)": price, "Shares": seed}, index=tickers)
-    editor_df.index.name = "Ticker"
-    st.markdown("**Shares held** (edit the Shares column)")
-    edited = st.data_editor(
-        editor_df, key="shares|" + ",".join(f"{t}:{seed[t]:g}" for t in tickers),
-        disabled=["Company", "Latest price ($)"],
-        column_config={"Latest price ($)": st.column_config.NumberColumn(format="$%.2f"),
-                       "Shares": st.column_config.NumberColumn(min_value=0.0, step=1.0, format="%.2f")},
-        width="stretch",
-    )
-    shares = pd.to_numeric(edited["Shares"], errors="coerce").fillna(0).clip(lower=0)
-    active = [t for t in tickers if shares[t] > 0]
-    if not active:
-        st.error("All share counts are zero. Give at least one stock some shares.")
-        st.stop()
+    # ---- Compact table: one row per stock ----
+    widths = [2.4, 1.3, 1.5, 1.5, 0.9]
+    shares, removed = {}, {}
+    with st.columns([3, 2])[0]:
+        for col, name in zip(st.columns(widths), ["Stock", "Latest price", "Shares", "Value", "Remove"]):
+            col.markdown(f"**{name}**")
+        for t in all_t:
+            r = st.columns(widths, vertical_alignment="center")
+            seed = float(orig.at[t, "shares"]) if t in orig.index else float(added[t])
+            r[0].markdown(f"**{t}** {'(new)' if t in added else company[t]}")
+            r[1].markdown(f"${price[t]:,.2f}")
+            shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=seed, step=1.0, format="%g",
+                                          key=f"sh_{t}", label_visibility="collapsed")
+            removed[t] = r[4].checkbox(f"Remove {t}", key=f"rm_{t}", label_visibility="collapsed")
+            r[3].markdown("removed" if removed[t] else f"${shares[t] * price[t]:,.2f}")
 
-    # ---- Add-up at latest prices ----
-    value = shares * price
-    total = float(value.sum())
+        active = [t for t in all_t if not removed[t] and shares[t] > 0]
+        total_shares = sum(shares[t] for t in active)
+        total = sum(shares[t] * price[t] for t in active)
+        tr = st.columns(widths)
+        tr[0].markdown("**TOTAL**")
+        tr[2].markdown(f"**{total_shares:,.2f}**")
+        tr[3].markdown(f"**${total:,.2f}**")
+
     o_price = pd.Series({t: px(t) for t in orig.index})
     o_value = orig["shares"] * o_price
     o_total = float(o_value.sum())
     o_w = o_value / o_total
 
-    pos = pd.DataFrame({"Shares": shares, "Latest price ($)": price, "Value ($)": value})
-    pos.loc["TOTAL"] = [shares.sum(), np.nan, total]
-    st.dataframe(pos.style.format({"Shares": "{:,.2f}", "Latest price ($)": "${:,.2f}", "Value ($)": "${:,.2f}"},
-                                  na_rep=""), width="stretch")
     st.metric("Total portfolio value (latest prices)", f"${total:,.2f}",
               f"{usd(total - o_total)} vs original at latest prices (${o_total:,.0f})")
+    st.caption(f"Latest prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
 
     n = len(active)
+    if n == 0:
+        st.error("No stocks left. Untick Remove on a stock or give one some shares.")
+        st.stop()
     if n < 2:
         st.error("Keep at least 2 stocks with shares above zero. MPT needs more than one asset.")
         st.stop()
@@ -464,7 +459,20 @@ def run_streamlit():
                  "Raise 'Max weight per stock' in the sidebar or add more stocks.")
         st.stop()
 
-    mod = holdings_from_shares(shares[active], price[active], company[active], purchase[active])
+    universe = list(orig.index) + [t for t in active if t not in orig.index]
+    returns = prices_to_returns(prices, universe)
+    if len(returns) < 60:
+        st.error("Not enough overlapping price history for these stocks. Try removing the newest one.")
+        st.stop()
+    span = (returns.index[-1] - returns.index[0]).days / 365.25
+    st.caption(f"Analysis window: {returns.index[0]:%d %b %Y} to {returns.index[-1]:%d %b %Y} "
+               f"({span:.1f} years), the same for the original and your portfolio.")
+    if span < years - 0.5:
+        st.warning(f"The window is shorter than the {years} years you chose because one of the stocks "
+                   "has a shorter price history.")
+
+    sh = pd.Series(shares)
+    mod = holdings_from_shares(sh[active], price[active], company[active], purchase[active])
     weights = mod["weight"]
     mu_o, cov_o = annual_stats(returns[list(orig.index)])
     o_ret, o_vol, o_sh = portfolio_perf(o_w.values, mu_o, cov_o, rf)
@@ -495,8 +503,10 @@ def run_streamlit():
 
     st.subheader("What changed")
     rows = []
-    for t in list(orig.index) + new:
+    for t in all_t:
         in_o, in_n = t in orig.index, t in active
+        if not in_o and not in_n:
+            continue
         rows.append({
             "Ticker": t,
             "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
