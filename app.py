@@ -70,28 +70,16 @@ def fetch_returns(tickers: list[str], years: int = 5) -> pd.DataFrame:
     return prices_to_returns(fetch_prices(tickers, years), tickers)
 
 
-def seed_weights(kept, new, orig_weights: pd.Series, equal: bool = False, new_each: float = 0.05) -> pd.Series:
-    """Starting weights for the builder. 'Keep mix': old stocks keep their relative weights,
-    each new stock gets new_each (capped so new stocks total at most 50%)."""
-    tickers = list(kept) + list(new)
-    if equal or not kept:
-        return pd.Series(1 / len(tickers), index=tickers)
-    new_each = min(new_each, 0.5 / len(new)) if new else 0.0
-    old = orig_weights[kept] / orig_weights[kept].sum() * (1 - new_each * len(new))
-    return pd.concat([old, pd.Series(new_each, index=list(new), dtype=float)]) if new else old
-
-
-def make_holdings(weights: pd.Series, price: pd.Series, company: pd.Series,
-                  purchase: pd.Series, budget: float) -> pd.DataFrame:
-    """Turn weights + a total budget into a holdings table (shares may be fractional)."""
-    w = weights / weights.sum()
-    df = pd.DataFrame({"company": company, "current_price": price, "purchase_price": purchase})
-    df["market_value"] = w * budget
-    df["shares"] = df["market_value"] / df["current_price"]
+def holdings_from_shares(shares: pd.Series, price: pd.Series, company: pd.Series,
+                         purchase: pd.Series) -> pd.DataFrame:
+    """Holdings table from share counts: value = shares x latest price, weight = share of the total."""
+    df = pd.DataFrame({"company": company, "shares": shares, "purchase_price": purchase,
+                       "current_price": price})
+    df["market_value"] = df["shares"] * df["current_price"]
     df["cost_basis"] = df["shares"] * df["purchase_price"]
     df["gain"] = df["market_value"] - df["cost_basis"]
     df["gain_pct"] = (df["gain"] / df["cost_basis"]).fillna(0.0)
-    df["weight"] = w
+    df["weight"] = df["market_value"] / df["market_value"].sum()
     df.index.name = "ticker"
     return df[["company", "shares", "purchase_price", "current_price", "market_value",
                "cost_basis", "gain", "gain_pct", "weight"]]
@@ -344,9 +332,9 @@ def run_streamlit():
         st.error(f"portfolio.csv could not be read (is it empty or missing columns?): {e}")
         st.stop()
 
-    st.subheader("Original portfolio")
+    st.subheader("Original portfolio (from your CSV)")
     c1, c2, c3 = st.columns(3)
-    c1.metric("Market value", f"${orig['market_value'].sum():,.0f}")
+    c1.metric("Market value (CSV prices)", f"${orig['market_value'].sum():,.0f}")
     c2.metric("Total gain", f"${orig['gain'].sum():,.0f}")
     c3.metric("Largest position", f"{orig['weight'].idxmax()} ({orig['weight'].max():.0%})")
     st.dataframe(
@@ -356,30 +344,32 @@ def run_streamlit():
         width="stretch",
     )
 
-    # ---- Build your portfolio: budget, remove, add ----
+    # ---- Build your portfolio: add / remove stocks and set shares ----
     st.subheader("Build your portfolio")
-    st.caption("Set a budget, remove stocks, or add new ones. Everything below updates to show how the "
-               "MPT numbers change compared with your original portfolio.")
-    b1, b2 = st.columns(2)
-    budget = b1.number_input("Total budget ($)", min_value=1000.0, value=float(round(orig["market_value"].sum())),
-                             step=1000.0, format="%.0f", key="budget")
-    remove = b2.multiselect("Remove stocks", list(orig.index), key="remove")
-    raw = st.text_input("Add stocks (tickers separated by commas)", placeholder="e.g. NVDA, MSFT, JPM", key="add_raw")
-    mode = st.radio("Starting weights", ["Keep my current mix (new stocks get 5% each)", "Equal weight"],
-                    horizontal=True, key="mode")
+    st.caption("Add or remove stocks and set how many shares of each you hold. Each position is valued at the "
+               "latest price (shares x price) and the total is added up for you.")
+    remove = st.multiselect("Remove stocks", list(orig.index), key="remove")
+    raw = st.text_input("Add stocks: TICKER or TICKER:SHARES, separated by commas",
+                        placeholder="e.g. NVDA:25, MSFT:10  (shares default to 10 if left out)", key="add_raw")
 
-    new, invalid, dup = [], [], []
-    for t in [t for t in re.split(r"[,\s;]+", raw.upper()) if t]:
-        if not re.fullmatch(r"[A-Z0-9.\-]{1,10}", t):
-            invalid.append(t)
+    new_qty, invalid, dup = {}, [], []
+    for seg in [x.strip() for x in re.split(r"[,;]+", raw.upper()) if x.strip()]:
+        m = re.fullmatch(r"([A-Z0-9.\-]{1,10})(?:[:\s]+(\d+(?:\.\d+)?))?", seg)
+        if not m:
+            invalid.append(seg)
+            continue
+        t, qty = m.group(1), float(m.group(2)) if m.group(2) else 10.0
+        if qty <= 0:
+            invalid.append(seg)
         elif t in orig.index:
             dup.append(t)
-        elif t not in new:
-            new.append(t)
+        elif t not in new_qty:
+            new_qty[t] = qty
+    new = list(new_qty)
     if invalid:
-        st.warning(f"Ignored (not a valid ticker format): {', '.join(invalid)}")
+        st.warning(f"Ignored: {', '.join(invalid)}. Use TICKER or TICKER:SHARES, separated by commas.")
     if dup:
-        st.info(f"Already in your portfolio: {', '.join(dup)}. Change them in the weights table instead.")
+        st.info(f"Already in your portfolio: {', '.join(dup)}. Change their shares in the table below.")
 
     @st.cache_data(show_spinner=False, ttl=3600)
     def get_prices(tickers: tuple, yrs: int) -> pd.DataFrame:
@@ -389,7 +379,7 @@ def run_streamlit():
         with st.spinner("Downloading price history from Yahoo Finance (can take up to a minute)..."):
             prices = get_prices(tuple(list(orig.index) + new), years)
     except Exception as e:
-        st.error("Price download failed, so the MPT results can't be calculated.")
+        st.error("Price download failed, so the latest prices and MPT results can't be calculated.")
         st.exception(e)
         st.info("Yahoo Finance sometimes rate-limits cloud servers. Wait a minute and use "
                 "**Rerun** from the menu (top right).")
@@ -406,13 +396,8 @@ def run_streamlit():
 
     kept = [t for t in orig.index if t not in remove]
     tickers = kept + new
-    n = len(tickers)
-    if n < 2:
-        st.error("Keep at least 2 stocks. MPT needs more than one asset.")
-        st.stop()
-    if max_w * n < 1:
-        st.error(f"With {n} stocks the max weight must be at least {1 / n:.0%}. "
-                 "Raise 'Max weight per stock' in the sidebar or add more stocks.")
+    if not tickers:
+        st.error("Your portfolio is empty. Un-remove a stock or add one.")
         st.stop()
 
     universe = list(orig.index) + new
@@ -421,46 +406,72 @@ def run_streamlit():
         st.error("Not enough overlapping price history for these stocks. Try removing the newest one.")
         st.stop()
     span = (returns.index[-1] - returns.index[0]).days / 365.25
-    st.caption(f"Analysis window: {returns.index[0]:%d %b %Y} to {returns.index[-1]:%d %b %Y} "
-               f"({span:.1f} years). Original and new portfolios are compared over this same window.")
+    last_date = prices.ffill().index[-1]
+    latest = prices.ffill().iloc[-1]
+    st.caption(f"Latest prices are the last close on {last_date:%d %b %Y}. Analysis window: "
+               f"{returns.index[0]:%d %b %Y} to {returns.index[-1]:%d %b %Y} ({span:.1f} years), "
+               "the same for the original and your portfolio.")
     if span < years - 0.5:
         st.warning(f"The window is shorter than the {years} years you chose because one of the stocks "
                    "has a shorter price history.")
 
-    latest = prices.ffill().iloc[-1]
-    price = pd.Series({t: orig.at[t, "current_price"] if t in orig.index else float(latest[t]) for t in tickers})
-    company = pd.Series({t: orig.at[t, "company"] if t in orig.index else t for t in tickers})
-    purchase = pd.Series({t: orig.at[t, "purchase_price"] if t in orig.index else float(latest[t]) for t in tickers})
+    def px(t):
+        v = latest.get(t)
+        return float(v) if v is not None and pd.notna(v) else float(orig.at[t, "current_price"])
 
-    seed = seed_weights(kept, new, orig["weight"], equal=(mode == "Equal weight"))
-    editor_df = pd.DataFrame({"Company": company, "Price ($)": price,
-                              "Weight (%)": (seed.reindex(tickers) * 100).round(2)}, index=tickers)
+    price = pd.Series({t: px(t) for t in tickers})
+    company = pd.Series({t: orig.at[t, "company"] if t in orig.index else t for t in tickers})
+    purchase = pd.Series({t: orig.at[t, "purchase_price"] if t in orig.index else px(t) for t in tickers})
+    seed = pd.Series({t: float(orig.at[t, "shares"]) if t in orig.index else new_qty[t] for t in tickers})
+
+    editor_df = pd.DataFrame({"Company": company, "Latest price ($)": price, "Shares": seed}, index=tickers)
     editor_df.index.name = "Ticker"
-    st.markdown("**Weights** (edit the Weight column; it is scaled to 100% automatically)")
+    st.markdown("**Shares held** (edit the Shares column)")
     edited = st.data_editor(
-        editor_df, key=f"weights|{mode}|{','.join(tickers)}", disabled=["Company", "Price ($)"],
-        column_config={"Price ($)": st.column_config.NumberColumn(format="$%.2f"),
-                       "Weight (%)": st.column_config.NumberColumn(min_value=0.0, max_value=100.0,
-                                                                   step=0.5, format="%.2f")},
+        editor_df, key="shares|" + ",".join(f"{t}:{seed[t]:g}" for t in tickers),
+        disabled=["Company", "Latest price ($)"],
+        column_config={"Latest price ($)": st.column_config.NumberColumn(format="$%.2f"),
+                       "Shares": st.column_config.NumberColumn(min_value=0.0, step=1.0, format="%.2f")},
         width="stretch",
     )
-    w_in = pd.to_numeric(edited["Weight (%)"], errors="coerce").fillna(0).clip(lower=0)
-    if w_in.sum() <= 0:
-        st.error("All weights are zero. Give at least one stock a weight.")
+    shares = pd.to_numeric(edited["Shares"], errors="coerce").fillna(0).clip(lower=0)
+    active = [t for t in tickers if shares[t] > 0]
+    if not active:
+        st.error("All share counts are zero. Give at least one stock some shares.")
         st.stop()
-    weights = w_in / w_in.sum()
-    st.caption(f"Weights you entered add up to {w_in.sum():.1f}% and are scaled to 100%.")
-    if (weights > max_w + 1e-9).any():
-        st.info("Some weights are above the sidebar max weight. That cap only applies to the optimised "
-                "Min Variance and Max Sharpe portfolios, not to your own weights.")
 
-    mod = make_holdings(weights, price, company, purchase, budget)
+    # ---- Add-up at latest prices ----
+    value = shares * price
+    total = float(value.sum())
+    o_price = pd.Series({t: px(t) for t in orig.index})
+    o_value = orig["shares"] * o_price
+    o_total = float(o_value.sum())
+    o_w = o_value / o_total
+
+    pos = pd.DataFrame({"Shares": shares, "Latest price ($)": price, "Value ($)": value})
+    pos.loc["TOTAL"] = [shares.sum(), np.nan, total]
+    st.dataframe(pos.style.format({"Shares": "{:,.2f}", "Latest price ($)": "${:,.2f}", "Value ($)": "${:,.2f}"},
+                                  na_rep=""), width="stretch")
+    st.metric("Total portfolio value (latest prices)", f"${total:,.2f}",
+              f"{usd(total - o_total)} vs original at latest prices (${o_total:,.0f})")
+
+    n = len(active)
+    if n < 2:
+        st.error("Keep at least 2 stocks with shares above zero. MPT needs more than one asset.")
+        st.stop()
+    if max_w * n < 1:
+        st.error(f"With {n} stocks the max weight must be at least {1 / n:.0%}. "
+                 "Raise 'Max weight per stock' in the sidebar or add more stocks.")
+        st.stop()
+
+    mod = holdings_from_shares(shares[active], price[active], company[active], purchase[active])
+    weights = mod["weight"]
     mu_o, cov_o = annual_stats(returns[list(orig.index)])
-    o_ret, o_vol, o_sh = portfolio_perf(orig["weight"].values, mu_o, cov_o, rf)
+    o_ret, o_vol, o_sh = portfolio_perf(o_w.values, mu_o, cov_o, rf)
 
     try:
         with st.spinner("Running optimisation..."):
-            res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns[tickers],
+            res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns[active],
                                holdings=mod, label="Your portfolio")
     except Exception as e:
         st.error("The optimisation failed for this combination of stocks and settings.")
@@ -471,11 +482,12 @@ def run_streamlit():
 
     # ---- Results ----
     st.subheader("Original vs your portfolio")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
-    m2.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
-    m3.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
-    m4.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Total value", usd(total), f"{usd(total - o_total)} vs original")
+    m2.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
+    m3.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
+    m4.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
+    m5.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
     cmp = pd.DataFrame({"Return": [o_ret, y_ret], "Volatility": [o_vol, y_vol], "Sharpe": [o_sh, y_sh]},
                        index=["Original portfolio", "Your portfolio"])
     st.dataframe(cmp.style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
@@ -484,21 +496,23 @@ def run_streamlit():
     st.subheader("What changed")
     rows = []
     for t in list(orig.index) + new:
-        in_o, in_n = t in orig.index, t in tickers
+        in_o, in_n = t in orig.index, t in active
         rows.append({
             "Ticker": t,
             "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
-            "Original weight": orig.at[t, "weight"] if in_o else 0.0,
-            "New weight": weights[t] if in_n else 0.0,
-            "Original value ($)": orig.at[t, "market_value"] if in_o else 0.0,
-            "New value ($)": mod.at[t, "market_value"] if in_n else 0.0,
-            "New shares": mod.at[t, "shares"] if in_n else 0.0,
+            "Original shares": float(orig.at[t, "shares"]) if in_o else 0.0,
+            "New shares": float(shares[t]) if in_n else 0.0,
+            "Original value ($)": float(o_value[t]) if in_o else 0.0,
+            "New value ($)": float(mod.at[t, "market_value"]) if in_n else 0.0,
+            "Original weight": float(o_w[t]) if in_o else 0.0,
+            "New weight": float(weights[t]) if in_n else 0.0,
         })
     chg = pd.DataFrame(rows).set_index("Ticker")
     chg["Weight change"] = chg["New weight"] - chg["Original weight"]
     st.dataframe(
-        chg.style.format({"Original weight": "{:.1%}", "New weight": "{:.1%}", "Weight change": "{:+.1%}",
-                          "Original value ($)": usd, "New value ($)": usd, "New shares": "{:,.2f}"}),
+        chg.style.format({"Original shares": "{:,.2f}", "New shares": "{:,.2f}", "Original value ($)": usd,
+                          "New value ($)": usd, "Original weight": "{:.1%}", "New weight": "{:.1%}",
+                          "Weight change": "{:+.1%}"}),
         width="stretch",
     )
 
@@ -509,7 +523,7 @@ def run_streamlit():
     with left:
         st.pyplot(plot_results(res, extra={"Original portfolio": (o_vol, o_ret)}))
     with right:
-        st.markdown(f"**Weights and suggested rebalance (budget ${budget:,.0f})**")
+        st.markdown(f"**Weights and suggested rebalance (value ${total:,.0f})**")
         fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
         fmt["Rebalance to Max Sharpe ($)"] = usd
         st.dataframe(res["weights"].style.format(fmt), width="stretch")
