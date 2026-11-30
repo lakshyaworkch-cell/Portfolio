@@ -31,6 +31,12 @@ PANEL = "#161b22"
 TEXT = "#e6edf3"
 MUTED = "#8b949e"
 GRID = "#30363d"
+DARK_RC = {
+    "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
+    "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
+    "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
+    "axes.titlecolor": TEXT, "font.size": 11,
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -158,6 +164,54 @@ def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
+def var_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 0.95,
+                 horizon: int = 1) -> dict:
+    """Parametric (variance-covariance, zero-mean) VaR and its decomposition.
+
+    values = dollar value of each position. With x = dollar positions and S = daily covariance:
+      Portfolio VaR   = z * sqrt(x'Sx)                 (z includes sqrt(horizon))
+      Marginal VaR_i  = z * (Sx)_i / sqrt(x'Sx)        ($ of VaR per extra $1 in stock i)
+      Component VaR_i = x_i * Marginal VaR_i           (sums exactly to Portfolio VaR)
+      Incremental VaR_i = VaR(all) - VaR(all except i) (exact effect of the whole position)
+    """
+    from scipy.stats import norm
+
+    tickers = list(values.index)
+    x = values.values.astype(float)
+    cov = returns[tickers].cov().values  # daily
+    z = float(norm.ppf(confidence) * np.sqrt(horizon))
+
+    def var_of(vec, sub_cov):
+        return z * float(np.sqrt(max(vec @ sub_cov @ vec, 0.0)))
+
+    port_var = var_of(x, cov)
+    risk = port_var / z if z else 0.0  # sqrt(x'Sx)
+    marginal = z * (cov @ x) / risk if risk > 0 else np.zeros(len(x))
+    component = x * marginal
+    standalone = z * np.sqrt(np.diag(cov)) * x
+    incremental = np.array([
+        port_var - (var_of(x[np.arange(len(x)) != i], cov[np.ix_(np.arange(len(x)) != i, np.arange(len(x)) != i)])
+                    if len(x) > 1 else 0.0)
+        for i in range(len(x))
+    ])
+    table = pd.DataFrame({
+        "Value ($)": x,
+        "Weight": x / x.sum(),
+        "Marginal VaR (per $1,000)": marginal * 1000,
+        "Component VaR ($)": component,
+        "% of VaR": component / port_var if port_var > 0 else 0.0,
+        "Incremental VaR ($)": incremental,
+        "Standalone VaR ($)": standalone,
+    }, index=tickers)
+    return {
+        "table": table,
+        "portfolio_var": port_var,
+        "standalone_sum": float(standalone.sum()),
+        "diversification_benefit": float(standalone.sum() - port_var),
+        "z": z,
+    }
+
+
 def run_analysis(
     portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None,
     holdings=None, label="Current",
@@ -224,12 +278,7 @@ def plot_results(res: dict, save: bool = False, extra: dict | None = None):
     """Efficient frontier chart in dark mode with light, readable text."""
     import matplotlib.pyplot as plt
 
-    rc = {
-        "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
-        "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
-        "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
-        "axes.titlecolor": TEXT, "font.size": 11,
-    }
+    rc = DARK_RC
     with plt.rc_context(rc):
         fig, ax = plt.subplots(figsize=(11, 7))
 
@@ -277,6 +326,28 @@ def plot_results(res: dict, save: bool = False, extra: dict | None = None):
         if save:
             Path("outputs").mkdir(exist_ok=True)
             fig.savefig("outputs/efficient_frontier.png", dpi=150)
+    return fig
+
+
+def plot_var_contribution(table: pd.DataFrame):
+    """Share of portfolio value vs share of portfolio VaR for each stock (dark mode)."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    with plt.rc_context(DARK_RC):
+        fig, ax = plt.subplots(figsize=(10, 4.8))
+        x, wd = np.arange(len(table)), 0.4
+        ax.bar(x - wd / 2, table["Weight"] * 100, wd, color="#4cc9f0", label="Share of portfolio value")
+        ax.bar(x + wd / 2, table["% of VaR"] * 100, wd, color="#ff6b6b", label="Share of portfolio VaR")
+        ax.set_xticks(x)
+        ax.set_xticklabels(table.index)
+        ax.yaxis.set_major_formatter(PercentFormatter(100, decimals=0))
+        ax.set_ylabel("Share of total (%)")
+        ax.set_title("Where the risk comes from: value vs VaR contribution", fontsize=13, pad=10)
+        ax.grid(axis="y", alpha=0.5)
+        leg = ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+        leg.get_frame().set_alpha(0.95)
+        fig.tight_layout()
     return fig
 
 
@@ -488,60 +559,109 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    # ---- Results ----
-    st.subheader("Original vs your portfolio")
-    m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Total value", usd(total), f"{usd(total - o_total)} vs original")
-    m2.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
-    m3.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
-    m4.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
-    m5.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
-    cmp = pd.DataFrame({"Return": [o_ret, y_ret], "Volatility": [o_vol, y_vol], "Sharpe": [o_sh, y_sh]},
-                       index=["Original portfolio", "Your portfolio"])
-    st.dataframe(cmp.style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
-                 width="stretch")
+    tab_mpt, tab_var = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental"])
 
-    st.subheader("What changed")
-    rows = []
-    for t in all_t:
-        in_o, in_n = t in orig.index, t in active
-        if not in_o and not in_n:
-            continue
-        rows.append({
-            "Ticker": t,
-            "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
-            "Original shares": float(orig.at[t, "shares"]) if in_o else 0.0,
-            "New shares": float(shares[t]) if in_n else 0.0,
-            "Original value ($)": float(o_value[t]) if in_o else 0.0,
-            "New value ($)": float(mod.at[t, "market_value"]) if in_n else 0.0,
-            "Original weight": float(o_w[t]) if in_o else 0.0,
-            "New weight": float(weights[t]) if in_n else 0.0,
-        })
-    chg = pd.DataFrame(rows).set_index("Ticker")
-    chg["Weight change"] = chg["New weight"] - chg["Original weight"]
-    st.dataframe(
-        chg.style.format({"Original shares": "{:,.2f}", "New shares": "{:,.2f}", "Original value ($)": usd,
-                          "New value ($)": usd, "Original weight": "{:.1%}", "New weight": "{:.1%}",
-                          "Weight change": "{:+.1%}"}),
-        width="stretch",
-    )
+    with tab_mpt:
+        st.subheader("Original vs your portfolio")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total value", usd(total), f"{usd(total - o_total)} vs original")
+        m2.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
+        m3.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
+        m4.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
+        m5.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
+        cmp = pd.DataFrame({"Return": [o_ret, y_ret], "Volatility": [o_vol, y_vol], "Sharpe": [o_sh, y_sh]},
+                           index=["Original portfolio", "Your portfolio"])
+        st.dataframe(cmp.style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                     width="stretch")
 
-    st.subheader("Optimised portfolios for your stocks")
-    st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
-                 width="stretch")
-    left, right = st.columns([3, 2])
-    with left:
-        st.pyplot(plot_results(res, extra={"Original portfolio": (o_vol, o_ret)}))
-    with right:
-        st.markdown(f"**Weights and suggested rebalance (value ${total:,.0f})**")
-        fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
-        fmt["Rebalance to Max Sharpe ($)"] = usd
-        st.dataframe(res["weights"].style.format(fmt), width="stretch")
+        st.subheader("What changed")
+        rows = []
+        for t in all_t:
+            in_o, in_n = t in orig.index, t in active
+            if not in_o and not in_n:
+                continue
+            rows.append({
+                "Ticker": t,
+                "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
+                "Original shares": float(orig.at[t, "shares"]) if in_o else 0.0,
+                "New shares": float(shares[t]) if in_n else 0.0,
+                "Original value ($)": float(o_value[t]) if in_o else 0.0,
+                "New value ($)": float(mod.at[t, "market_value"]) if in_n else 0.0,
+                "Original weight": float(o_w[t]) if in_o else 0.0,
+                "New weight": float(weights[t]) if in_n else 0.0,
+            })
+        chg = pd.DataFrame(rows).set_index("Ticker")
+        chg["Weight change"] = chg["New weight"] - chg["Original weight"]
+        st.dataframe(
+            chg.style.format({"Original shares": "{:,.2f}", "New shares": "{:,.2f}", "Original value ($)": usd,
+                              "New value ($)": usd, "Original weight": "{:.1%}", "New weight": "{:.1%}",
+                              "Weight change": "{:+.1%}"}),
+            width="stretch",
+        )
 
-    st.subheader("Correlation matrix")
-    st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
-                 width="stretch")
-    st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
+        st.subheader("Optimised portfolios for your stocks")
+        st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                     width="stretch")
+        left, right = st.columns([3, 2])
+        with left:
+            st.pyplot(plot_results(res, extra={"Original portfolio": (o_vol, o_ret)}))
+        with right:
+            st.markdown(f"**Weights and suggested rebalance (value ${total:,.0f})**")
+            fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
+            fmt["Rebalance to Max Sharpe ($)"] = usd
+            st.dataframe(res["weights"].style.format(fmt), width="stretch")
+
+        st.subheader("Correlation matrix")
+        st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
+                     width="stretch")
+        st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
+
+    with tab_var:
+        st.caption("Parametric (variance-covariance) Value at Risk in dollars, for the same stocks, shares and "
+                   "latest prices as above. Assumes normally distributed returns with zero mean.")
+        v1, v2, _ = st.columns([1.2, 1.2, 4])
+        conf = v1.selectbox("Confidence level", [0.90, 0.95, 0.99], index=1,
+                            format_func=lambda c: f"{c:.0%}", key="var_conf")
+        horizon = int(v2.number_input("Horizon (days)", min_value=1, max_value=30, value=1, step=1, key="var_h"))
+
+        val_now = pd.Series({t: shares[t] * price[t] for t in active})
+        vr = var_analysis(returns[active], val_now, conf, horizon)
+        vr_o = var_analysis(returns[list(orig.index)], o_value, conf, horizon)
+        delta = vr["portfolio_var"] - vr_o["portfolio_var"]
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric(f"Portfolio VaR ({conf:.0%}, {horizon}d)", usd(vr["portfolio_var"]))
+        k2.metric("VaR as % of value", f"{vr['portfolio_var'] / total:.2%}")
+        k3.metric("Original portfolio VaR", usd(vr_o["portfolio_var"]))
+        k4.metric("Incremental VaR of your changes", f"{'+' if delta >= 0 else '-'}${abs(delta):,.0f}",
+                  f"{delta / vr_o['portfolio_var']:+.1%} vs original", delta_color="inverse")
+        k5.metric("Diversification benefit", usd(vr["diversification_benefit"]))
+
+        tbl = vr["table"].copy()
+        tbl.insert(0, "Status", ["Added" if t not in orig.index else "Kept" for t in tbl.index])
+        tbl.index.name = "Ticker"
+        st.dataframe(
+            tbl.style.format({"Value ($)": usd, "Weight": "{:.1%}", "Marginal VaR (per $1,000)": "${:,.2f}",
+                              "Component VaR ($)": usd, "% of VaR": "{:.1%}", "Incremental VaR ($)": usd,
+                              "Standalone VaR ($)": usd}),
+            width="stretch",
+        )
+        st.caption(f"Component VaR adds up to the portfolio VaR ({usd(tbl['Component VaR ($)'].sum())}). "
+                   "Stocks whose % of VaR is bigger than their weight add more risk than their size suggests.")
+        st.pyplot(plot_var_contribution(vr["table"]))
+
+        with st.expander("What do these three measures mean?"):
+            st.markdown(
+                "- **Marginal VaR**: how much the portfolio VaR rises if you put one more $1,000 into that stock "
+                "(a rate of change).\n"
+                "- **Component VaR**: that stock's share of today's portfolio VaR (marginal VaR x position size). "
+                "The components add up exactly to the portfolio VaR.\n"
+                "- **Incremental VaR**: the exact change in portfolio VaR from holding the whole position "
+                "versus not holding it at all. It is close to Component VaR for small positions and differs for large ones.\n"
+                "- **Standalone VaR**: the stock's VaR on its own. Their sum minus portfolio VaR is the diversification benefit.\n\n"
+                "VaR is the loss you would not expect to exceed at the chosen confidence over the horizon. "
+                "The normal-distribution assumption tends to understate the risk of extreme days."
+            )
 
 
 def _in_streamlit() -> bool:
