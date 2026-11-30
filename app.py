@@ -380,6 +380,9 @@ def main():
 def run_streamlit():
     import re
     import streamlit as st
+    from factor_based import (fetch_factor_returns, estimate_factor_exposures,
+                              portfolio_factor_exposure, factor_attribution,
+                              construct_factor_portfolio, STYLE_FACTORS)
 
     st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
     st.title("Portfolio Analysis: Modern Portfolio Theory")
@@ -559,7 +562,7 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    tab_mpt, tab_var = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental"])
+    tab_mpt, tab_var, tab_factor = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction"])
 
     with tab_mpt:
         st.subheader("Original vs your portfolio")
@@ -662,6 +665,93 @@ def run_streamlit():
                 "VaR is the loss you would not expect to exceed at the chosen confidence over the horizon. "
                 "The normal-distribution assumption tends to understate the risk of extreme days."
             )
+
+
+    with tab_factor:
+        st.subheader("Factor exposures and factor-based construction")
+        st.caption("Factor proxies are ETF-based spreads, not pure academic factor portfolios. "
+                   "Exposures are OLS sensitivities estimated from daily returns.")
+        try:
+            with st.spinner("Downloading factor-proxy history and estimating exposures..."):
+                factor_returns = fetch_factor_returns(years)
+                factor_returns = factor_returns.loc[factor_returns.index.intersection(returns.index)]
+                betas, factor_diagnostics = estimate_factor_exposures(returns[active], factor_returns)
+        except Exception as e:
+            st.error("Factor data or exposure estimation failed.")
+            st.exception(e)
+            st.stop()
+
+        current_factor_weights = pd.Series(weights, index=weights.index)
+        current_exposure = portfolio_factor_exposure(current_factor_weights, betas)
+        fc1, fc2 = st.columns(2)
+        with fc1:
+            st.markdown("**Stock-level factor exposures (regression betas)**")
+            st.dataframe(betas.style.format("{:.2f}"), width="stretch")
+        with fc2:
+            st.markdown("**Current portfolio factor exposures**")
+            st.dataframe(current_exposure.rename("Current exposure").to_frame().style.format("{:.2f}"),
+                         width="stretch")
+        st.markdown("**Regression diagnostics**")
+        st.dataframe(factor_diagnostics.style.format({"Alpha (daily)": "{:.4%}", "R-squared": "{:.3f}"}),
+                     width="stretch")
+
+        st.divider()
+        st.markdown("**Construct a factor-aware portfolio**")
+        mode_label = st.radio("Construction approach", ["Factor neutral", "Smart beta"], horizontal=True,
+                              key="factor_mode")
+        factor_mode = "neutral" if mode_label == "Factor neutral" else "smart_beta"
+        objective = st.selectbox("Optimisation objective", ["Minimum volatility", "Maximum Sharpe"],
+                                 key="factor_objective")
+        factor_tolerance = st.slider("Exposure tolerance", 0.05, 0.50, 0.15, 0.05,
+                                     help="Allowed deviation around each target exposure.", key="factor_tol")
+        target_exposures = {}
+        if factor_mode == "smart_beta":
+            st.caption("Set desired style-factor tilts. Market exposure is targeted around 1.0.")
+            defaults = {"Size": 0.15, "Value": 0.15, "Momentum": 0.20,
+                        "Quality": 0.20, "Low Volatility": 0.15}
+            cols = st.columns(5)
+            for col, factor in zip(cols, STYLE_FACTORS):
+                target_exposures[factor] = col.number_input(factor, min_value=-1.0, max_value=1.0,
+                                                            value=defaults[factor], step=0.05,
+                                                            key=f"smart_target_{factor}")
+        if st.button("Optimise factor portfolio", type="primary", key="run_factor_opt"):
+            try:
+                factor_weights, target_factor_exposure, factor_stats = construct_factor_portfolio(
+                    returns[active], factor_returns, betas, mode=factor_mode, max_weight=max_w,
+                    risk_free_rate=rf, target_exposures=target_exposures,
+                    tolerance=factor_tolerance, objective=objective)
+                st.session_state["factor_result"] = {
+                    "weights": factor_weights, "exposures": target_factor_exposure,
+                    "stats": factor_stats, "betas": betas, "factor_returns": factor_returns}
+            except Exception as e:
+                st.error(str(e))
+
+        factor_result = st.session_state.get("factor_result")
+        if factor_result:
+            fw = factor_result["weights"]
+            fe = factor_result["exposures"]
+            fs = factor_result["stats"]
+            st.markdown("**Factor-optimised portfolio metrics**")
+            q1, q2, q3 = st.columns(3)
+            q1.metric("Expected annual return", f"{fs['Expected return']:.2%}")
+            q2.metric("Annual volatility", f"{fs['Volatility']:.2%}")
+            q3.metric("Sharpe ratio", f"{fs['Sharpe']:.2f}")
+            st.markdown("**Recommended factor portfolio weights**")
+            factor_weight_table = pd.DataFrame({"Current weight": current_factor_weights,
+                                                "Factor portfolio weight": fw,
+                                                "Change": fw - current_factor_weights}).fillna(0)
+            st.dataframe(factor_weight_table.style.format("{:.2%}"), width="stretch")
+            st.markdown("**Current vs constructed factor exposures**")
+            exposure_compare = pd.DataFrame({"Current": current_exposure, "Factor portfolio": fe})
+            st.dataframe(exposure_compare.style.format("{:.2f}"), width="stretch")
+            attribution = factor_attribution(fw, betas, factor_result["factor_returns"])
+            st.markdown("**Estimated factor-return attribution**")
+            st.dataframe(attribution.style.format({"Exposure": "{:.2f}",
+                                                   "Annual factor return": "{:.2%}",
+                                                   "Estimated contribution": "{:.2%}"}),
+                         width="stretch")
+            st.caption("Factor attribution is an approximate historical decomposition, not a forecast. "
+                       "ETF proxy spreads can contain unintended exposures and estimation error.")
 
 
 def _in_streamlit() -> bool:
