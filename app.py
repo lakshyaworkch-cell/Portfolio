@@ -380,7 +380,7 @@ def main():
 def run_streamlit():
     import re
     import streamlit as st
-    from factor_based import (fetch_factor_returns, estimate_factor_exposures,
+    from factor_based import (fetch_asset_returns, fetch_factor_returns, estimate_factor_exposures,
                               portfolio_factor_exposure, factor_attribution,
                               construct_factor_portfolio, STYLE_FACTORS)
 
@@ -671,15 +671,37 @@ def run_streamlit():
         st.subheader("Factor exposures and factor-based construction")
         st.caption("Factor proxies are ETF-based spreads, not pure academic factor portfolios. "
                    "Exposures are OLS sensitivities estimated from daily returns.")
+
+        # Independent lookback: factor regression history is not restricted by the MPT lookback.
+        factor_years = st.slider(
+            "Factor regression lookback (years)",
+            min_value=1, max_value=10, value=5, step=1,
+            help="This independently controls the stock and factor ETF history used for OLS exposures.",
+            key="factor_lookback_years",
+        )
         try:
-            with st.spinner("Downloading factor-proxy history and estimating exposures..."):
-                factor_returns = fetch_factor_returns(years)
-                factor_returns = factor_returns.loc[factor_returns.index.intersection(returns.index)]
-                betas, factor_diagnostics = estimate_factor_exposures(returns[active], factor_returns)
+            with st.spinner("Downloading stock and factor ETF history and estimating exposures..."):
+                factor_asset_returns = fetch_asset_returns(active, factor_years)
+                factor_returns = fetch_factor_returns(factor_years)
+                common_factor_dates = factor_asset_returns.index.intersection(factor_returns.index)
+                factor_asset_returns = factor_asset_returns.loc[common_factor_dates]
+                factor_returns = factor_returns.loc[common_factor_dates]
+                if len(common_factor_dates) == 0:
+                    raise ValueError("No overlapping stock and factor ETF dates were found.")
+                betas, factor_diagnostics = estimate_factor_exposures(
+                    factor_asset_returns, factor_returns
+                )
         except Exception as e:
             st.error("Factor data or exposure estimation failed.")
             st.exception(e)
             st.stop()
+
+        st.caption(
+            f"Regression sample: {factor_asset_returns.index.min():%d %b %Y} to "
+            f"{factor_asset_returns.index.max():%d %b %Y} | "
+            f"{len(factor_asset_returns):,} daily observations | "
+            f"Requested lookback: {factor_years} year(s)."
+        )
 
         current_factor_weights = pd.Series(weights, index=weights.index)
         current_exposure = portfolio_factor_exposure(current_factor_weights, betas)
