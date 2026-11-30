@@ -31,6 +31,13 @@ PANEL = "#161b22"
 TEXT = "#e6edf3"
 MUTED = "#8b949e"
 GRID = "#30363d"
+DARK_RC = {
+    "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
+    "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
+    "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
+    "axes.titlecolor": TEXT, "font.size": 11,
+}
+STRATEGY_COLOURS = {"Current": "#ffffff", "Min Variance": "#4cc9f0", "Max Sharpe": "#ffd60a"}
 
 
 # --------------------------------------------------------------------------- #
@@ -134,6 +141,46 @@ def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
+def backtest(returns: pd.DataFrame, weights: pd.DataFrame, start_value: float) -> pd.DataFrame:
+    """What-if, buy-and-hold: invest start_value on day 1 at each weight set, no later trades."""
+    growth = (1 + returns).cumprod()
+    values = pd.DataFrame(index=returns.index)
+    for name in weights.columns:
+        w = weights[name].reindex(returns.columns).values
+        values[name] = (growth * w).sum(axis=1) * start_value
+    first = returns.index[0] - pd.Timedelta(days=1)
+    start_row = pd.DataFrame({c: [start_value] for c in values.columns}, index=[first])
+    return pd.concat([start_row, values])
+
+
+def backtest_stats(values: pd.DataFrame) -> pd.DataFrame:
+    rets = values.pct_change().dropna()
+    years = (values.index[-1] - values.index[0]).days / 365.25
+    ratio = values.iloc[-1] / values.iloc[0]
+    return pd.DataFrame({
+        "Final value": values.iloc[-1],
+        "Total return": ratio - 1,
+        "CAGR": ratio ** (1 / years) - 1,
+        "Volatility": rets.std() * np.sqrt(TRADING_DAYS),
+        "Max drawdown": (values / values.cummax() - 1).min(),
+    })
+
+
+def out_of_sample(returns, w_cur, rf, max_weight, start_value, split=0.5):
+    """Pick weights using the first part of history only, then test on the unseen rest."""
+    cut = int(len(returns) * split)
+    train, test = returns.iloc[:cut], returns.iloc[cut:]
+    mu, cov = annual_stats(train)
+    w = pd.DataFrame(
+        {"Current": w_cur, "Min Variance": min_variance(mu, cov, max_weight),
+         "Max Sharpe": max_sharpe(mu, cov, rf, max_weight)},
+        index=returns.columns,
+    )
+    values = backtest(test, w, start_value)
+    return {"values": values, "stats": backtest_stats(values), "weights": w,
+            "fit_end": train.index[-1], "test_start": test.index[0]}
+
+
 def run_analysis(
     portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None
 ) -> dict:
@@ -162,8 +209,19 @@ def run_analysis(
     total_value = holdings["market_value"].sum()
     weights["Rebalance to Max Sharpe ($)"] = (weights["Max Sharpe"] - weights["Current"]) * total_value
 
+    r = returns[tickers]
+    w_df = pd.DataFrame({"Current": w_cur, "Min Variance": w_min, "Max Sharpe": w_sharpe}, index=tickers)
+    bt_values = backtest(r, w_df, total_value)
+    try:
+        oos = out_of_sample(r, w_cur, rf, max_weight, total_value)
+    except RuntimeError:
+        oos = None
+
     return {
         "holdings": holdings,
+        "backtest": bt_values,
+        "bt_stats": backtest_stats(bt_values),
+        "oos": oos,
         "returns": returns,
         "mu": mu,
         "cov": cov,
@@ -197,12 +255,7 @@ def plot_results(res: dict, save: bool = False):
     """Efficient frontier chart in dark mode with light, readable text."""
     import matplotlib.pyplot as plt
 
-    rc = {
-        "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
-        "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
-        "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
-        "axes.titlecolor": TEXT, "font.size": 11,
-    }
+    rc = DARK_RC
     with plt.rc_context(rc):
         fig, ax = plt.subplots(figsize=(11, 7))
 
@@ -249,6 +302,41 @@ def plot_results(res: dict, save: bool = False):
     return fig
 
 
+def format_bt_stats(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["Final value"] = out["Final value"].map("${:,.0f}".format)
+    for c in ["Total return", "CAGR", "Volatility", "Max drawdown"]:
+        out[c] = out[c].map("{:.1%}".format)
+    return out
+
+
+BT_STYLE = {"Final value": "${:,.0f}", "Total return": "{:.1%}", "CAGR": "{:.1%}",
+            "Volatility": "{:.1%}", "Max drawdown": "{:.1%}"}
+
+
+def plot_backtest(values: pd.DataFrame, title: str, save_path: str | None = None):
+    """Growth of the portfolio value under each weight set, dark mode."""
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
+
+    with plt.rc_context(DARK_RC):
+        fig, ax = plt.subplots(figsize=(11, 5.5))
+        for name in values.columns:
+            ax.plot(values.index, values[name], lw=2.2, color=STRATEGY_COLOURS.get(name),
+                    label=f"{name}: ${values[name].iloc[-1]:,.0f}")
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v/1000:,.0f}k"))
+        ax.set_ylabel("Portfolio value")
+        ax.set_title(title, fontsize=13, pad=10)
+        ax.grid(alpha=0.5)
+        leg = ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="upper left")
+        leg.get_frame().set_alpha(0.95)
+        fig.tight_layout()
+        if save_path:
+            Path(save_path).parent.mkdir(exist_ok=True)
+            fig.savefig(save_path, dpi=150)
+    return fig
+
+
 def main():
     p = argparse.ArgumentParser(description="MPT portfolio analysis")
     p.add_argument("--portfolio", default=str(DEFAULT_PORTFOLIO))
@@ -268,7 +356,18 @@ def main():
         res["summary"].to_csv("outputs/summary.csv")
         res["weights"].to_csv("outputs/weights.csv")
     import matplotlib.pyplot as plt
+    print("\n=== What-if: same money, suggested weights (full period, in-sample) ===\n",
+          format_bt_stats(res["bt_stats"]))
+    if res["oos"]:
+        print(f"\n=== Out-of-sample: weights fitted up to {res['oos']['fit_end']:%Y-%m-%d}, "
+              f"tested from {res['oos']['test_start']:%Y-%m-%d} ===\n", format_bt_stats(res["oos"]["stats"]))
+
     plot_results(res, save=a.save)
+    plot_backtest(res["backtest"], "What if you had started with the suggested weights? (in-sample)",
+                  "outputs/whatif_in_sample.png" if a.save else None)
+    if res["oos"]:
+        plot_backtest(res["oos"]["values"], "Out-of-sample: weights fitted on earlier data only",
+                      "outputs/whatif_out_of_sample.png" if a.save else None)
     plt.show()
 
 
@@ -342,6 +441,34 @@ def run_streamlit():
                                          "Max Sharpe": "{:.1%}", "Rebalance to Max Sharpe ($)": lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"}),
             width="stretch",
         )
+
+    st.subheader("What if you had rebalanced?")
+    st.caption(f"Starts with your current total value (${holdings['market_value'].sum():,.0f}) invested on day 1 "
+               "in each weight set and held with no further trades. 'Current' means today's mix.")
+    tab_in, tab_out = st.tabs(["In-sample (full period)", "Out-of-sample (more realistic)"])
+    with tab_in:
+        bs = res["bt_stats"]
+        gap = bs.loc["Max Sharpe", "Final value"] - bs.loc["Current", "Final value"]
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Current mix would be", f"${bs.loc['Current', 'Final value']:,.0f}")
+        m2.metric("Max Sharpe weights would be", f"${bs.loc['Max Sharpe', 'Final value']:,.0f}",
+                  f"{'+' if gap >= 0 else '-'}${abs(gap):,.0f} vs current")
+        m3.metric("Min Variance weights would be", f"${bs.loc['Min Variance', 'Final value']:,.0f}")
+        st.pyplot(plot_backtest(res["backtest"], "What if you had started with the suggested weights?"))
+        st.dataframe(bs.style.format(BT_STYLE), width="stretch")
+        st.warning("These weights were chosen using this same price history, so the result looks better than "
+                   "it could have in real life (look-ahead bias). See the out-of-sample tab for a fairer test.")
+    with tab_out:
+        oos = res["oos"]
+        if oos is None:
+            st.info("Out-of-sample test could not be run for these settings.")
+        else:
+            st.caption(f"Weights chosen using data up to {oos['fit_end']:%d %b %Y} only, then tested from "
+                       f"{oos['test_start']:%d %b %Y} on prices the optimiser never saw.")
+            st.pyplot(plot_backtest(oos["values"], "Out-of-sample: weights fitted on earlier data only"))
+            st.dataframe(oos["stats"].style.format(BT_STYLE), width="stretch")
+            st.dataframe(oos["weights"].style.format("{:.1%}"), width="stretch")
+            st.caption("Past performance does not predict future results. Not financial advice.")
 
     st.subheader("Correlation matrix")
     st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
