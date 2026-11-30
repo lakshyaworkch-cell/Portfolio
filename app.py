@@ -31,13 +31,6 @@ PANEL = "#161b22"
 TEXT = "#e6edf3"
 MUTED = "#8b949e"
 GRID = "#30363d"
-DARK_RC = {
-    "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
-    "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
-    "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
-    "axes.titlecolor": TEXT, "font.size": 11,
-}
-STRATEGY_COLOURS = {"Current": "#ffffff", "Min Variance": "#4cc9f0", "Max Sharpe": "#ffd60a"}
 
 
 # --------------------------------------------------------------------------- #
@@ -55,17 +48,53 @@ def load_portfolio(path: str | Path = DEFAULT_PORTFOLIO) -> pd.DataFrame:
     return df.set_index("ticker")
 
 
-def fetch_returns(tickers: list[str], years: int = 5) -> pd.DataFrame:
-    """Download adjusted close prices and return daily simple returns."""
+def fetch_prices(tickers, years: int = 5) -> pd.DataFrame:
+    """Download adjusted close prices. Tickers with no data are dropped from the result."""
     import yfinance as yf
 
-    prices = yf.download(
-        tickers, period=f"{years}y", auto_adjust=True, progress=False
-    )["Close"]
+    tickers = list(tickers)
+    prices = yf.download(tickers, period=f"{years}y", auto_adjust=True, progress=False)["Close"]
     if isinstance(prices, pd.Series):
         prices = prices.to_frame(tickers[0])
-    prices = prices[tickers].dropna(how="all").ffill().dropna()
-    return prices.pct_change().dropna()
+    return prices.dropna(axis=1, how="all")
+
+
+def prices_to_returns(prices: pd.DataFrame, tickers) -> pd.DataFrame:
+    """Daily simple returns over the window where ALL given tickers have data."""
+    p = prices[list(tickers)].dropna(how="all").ffill().dropna()
+    return p.pct_change().dropna()
+
+
+def fetch_returns(tickers: list[str], years: int = 5) -> pd.DataFrame:
+    """Download adjusted close prices and return daily simple returns."""
+    return prices_to_returns(fetch_prices(tickers, years), tickers)
+
+
+def seed_weights(kept, new, orig_weights: pd.Series, equal: bool = False, new_each: float = 0.05) -> pd.Series:
+    """Starting weights for the builder. 'Keep mix': old stocks keep their relative weights,
+    each new stock gets new_each (capped so new stocks total at most 50%)."""
+    tickers = list(kept) + list(new)
+    if equal or not kept:
+        return pd.Series(1 / len(tickers), index=tickers)
+    new_each = min(new_each, 0.5 / len(new)) if new else 0.0
+    old = orig_weights[kept] / orig_weights[kept].sum() * (1 - new_each * len(new))
+    return pd.concat([old, pd.Series(new_each, index=list(new), dtype=float)]) if new else old
+
+
+def make_holdings(weights: pd.Series, price: pd.Series, company: pd.Series,
+                  purchase: pd.Series, budget: float) -> pd.DataFrame:
+    """Turn weights + a total budget into a holdings table (shares may be fractional)."""
+    w = weights / weights.sum()
+    df = pd.DataFrame({"company": company, "current_price": price, "purchase_price": purchase})
+    df["market_value"] = w * budget
+    df["shares"] = df["market_value"] / df["current_price"]
+    df["cost_basis"] = df["shares"] * df["purchase_price"]
+    df["gain"] = df["market_value"] - df["cost_basis"]
+    df["gain_pct"] = (df["gain"] / df["cost_basis"]).fillna(0.0)
+    df["weight"] = w
+    df.index.name = "ticker"
+    return df[["company", "shares", "purchase_price", "current_price", "market_value",
+               "cost_basis", "gain", "gain_pct", "weight"]]
 
 
 # --------------------------------------------------------------------------- #
@@ -141,50 +170,12 @@ def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42) -> pd.DataFrame:
 # --------------------------------------------------------------------------- #
 # Orchestration
 # --------------------------------------------------------------------------- #
-def backtest(returns: pd.DataFrame, weights: pd.DataFrame, start_value: float) -> pd.DataFrame:
-    """What-if, buy-and-hold: invest start_value on day 1 at each weight set, no later trades."""
-    growth = (1 + returns).cumprod()
-    values = pd.DataFrame(index=returns.index)
-    for name in weights.columns:
-        w = weights[name].reindex(returns.columns).values
-        values[name] = (growth * w).sum(axis=1) * start_value
-    first = returns.index[0] - pd.Timedelta(days=1)
-    start_row = pd.DataFrame({c: [start_value] for c in values.columns}, index=[first])
-    return pd.concat([start_row, values])
-
-
-def backtest_stats(values: pd.DataFrame) -> pd.DataFrame:
-    rets = values.pct_change().dropna()
-    years = (values.index[-1] - values.index[0]).days / 365.25
-    ratio = values.iloc[-1] / values.iloc[0]
-    return pd.DataFrame({
-        "Final value": values.iloc[-1],
-        "Total return": ratio - 1,
-        "CAGR": ratio ** (1 / years) - 1,
-        "Volatility": rets.std() * np.sqrt(TRADING_DAYS),
-        "Max drawdown": (values / values.cummax() - 1).min(),
-    })
-
-
-def out_of_sample(returns, w_cur, rf, max_weight, start_value, split=0.5):
-    """Pick weights using the first part of history only, then test on the unseen rest."""
-    cut = int(len(returns) * split)
-    train, test = returns.iloc[:cut], returns.iloc[cut:]
-    mu, cov = annual_stats(train)
-    w = pd.DataFrame(
-        {"Current": w_cur, "Min Variance": min_variance(mu, cov, max_weight),
-         "Max Sharpe": max_sharpe(mu, cov, rf, max_weight)},
-        index=returns.columns,
-    )
-    values = backtest(test, w, start_value)
-    return {"values": values, "stats": backtest_stats(values), "weights": w,
-            "fit_end": train.index[-1], "test_start": test.index[0]}
-
-
 def run_analysis(
-    portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None
+    portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None,
+    holdings=None, label="Current",
 ) -> dict:
-    holdings = load_portfolio(portfolio_path)
+    if holdings is None:
+        holdings = load_portfolio(portfolio_path)
     tickers = holdings.index.tolist()
     if returns is None:
         returns = fetch_returns(tickers, years)
@@ -196,7 +187,7 @@ def run_analysis(
 
     summary = pd.DataFrame(
         {
-            "Current": portfolio_perf(w_cur, mu, cov, rf),
+            label: portfolio_perf(w_cur, mu, cov, rf),
             "Min Variance": portfolio_perf(w_min, mu, cov, rf),
             "Max Sharpe": portfolio_perf(w_sharpe, mu, cov, rf),
         },
@@ -204,24 +195,13 @@ def run_analysis(
     ).T
 
     weights = pd.DataFrame(
-        {"Current": w_cur, "Min Variance": w_min, "Max Sharpe": w_sharpe}, index=tickers
+        {label: w_cur, "Min Variance": w_min, "Max Sharpe": w_sharpe}, index=tickers
     )
     total_value = holdings["market_value"].sum()
-    weights["Rebalance to Max Sharpe ($)"] = (weights["Max Sharpe"] - weights["Current"]) * total_value
-
-    r = returns[tickers]
-    w_df = pd.DataFrame({"Current": w_cur, "Min Variance": w_min, "Max Sharpe": w_sharpe}, index=tickers)
-    bt_values = backtest(r, w_df, total_value)
-    try:
-        oos = out_of_sample(r, w_cur, rf, max_weight, total_value)
-    except RuntimeError:
-        oos = None
+    weights["Rebalance to Max Sharpe ($)"] = (weights["Max Sharpe"] - weights[label]) * total_value
 
     return {
         "holdings": holdings,
-        "backtest": bt_values,
-        "bt_stats": backtest_stats(bt_values),
-        "oos": oos,
         "returns": returns,
         "mu": mu,
         "cov": cov,
@@ -231,6 +211,7 @@ def run_analysis(
         "frontier": efficient_frontier(mu, cov, max_weight),
         "random": random_portfolios(mu, cov, rf),
         "rf": rf,
+        "label": label,
     }
 
 
@@ -245,17 +226,22 @@ def format_summary(df: pd.DataFrame) -> pd.DataFrame:
 
 def format_weights(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
-    for c in ["Current", "Min Variance", "Max Sharpe"]:
+    for c in [c for c in out.columns if not c.startswith("Rebalance")]:
         out[c] = out[c].map("{:.1%}".format)
     out["Rebalance to Max Sharpe ($)"] = out["Rebalance to Max Sharpe ($)"].map(lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}")
     return out
 
 
-def plot_results(res: dict, save: bool = False):
+def plot_results(res: dict, save: bool = False, extra: dict | None = None):
     """Efficient frontier chart in dark mode with light, readable text."""
     import matplotlib.pyplot as plt
 
-    rc = DARK_RC
+    rc = {
+        "figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
+        "text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
+        "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
+        "axes.titlecolor": TEXT, "font.size": 11,
+    }
     with plt.rc_context(rc):
         fig, ax = plt.subplots(figsize=(11, 7))
 
@@ -271,13 +257,17 @@ def plot_results(res: dict, save: bool = False):
 
         s = res["summary"]
         styles = [
-            ("Current", "o", "#ffffff", 100),
+            (res.get("label", "Current"), "o", "#ffffff", 100),
             ("Min Variance", "D", "#4cc9f0", 100),
             ("Max Sharpe", "*", "#ffd60a", 300),
         ]
         for name, marker, colour, size in styles:
             ax.scatter(s.loc[name, "Volatility"], s.loc[name, "Return"], marker=marker,
                        c=colour, s=size, edgecolors=BG, linewidths=1.2, label=name, zorder=5)
+
+        for name, (x, y) in (extra or {}).items():
+            ax.scatter(x, y, marker="^", c="#ff9f1c", s=130, edgecolors=BG,
+                       linewidths=1.2, label=name, zorder=5)
 
         for t in res["mu"].index:
             vol = np.sqrt(res["cov"].loc[t, t])
@@ -302,41 +292,6 @@ def plot_results(res: dict, save: bool = False):
     return fig
 
 
-def format_bt_stats(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    out["Final value"] = out["Final value"].map("${:,.0f}".format)
-    for c in ["Total return", "CAGR", "Volatility", "Max drawdown"]:
-        out[c] = out[c].map("{:.1%}".format)
-    return out
-
-
-BT_STYLE = {"Final value": "${:,.0f}", "Total return": "{:.1%}", "CAGR": "{:.1%}",
-            "Volatility": "{:.1%}", "Max drawdown": "{:.1%}"}
-
-
-def plot_backtest(values: pd.DataFrame, title: str, save_path: str | None = None):
-    """Growth of the portfolio value under each weight set, dark mode."""
-    import matplotlib.pyplot as plt
-    from matplotlib.ticker import FuncFormatter
-
-    with plt.rc_context(DARK_RC):
-        fig, ax = plt.subplots(figsize=(11, 5.5))
-        for name in values.columns:
-            ax.plot(values.index, values[name], lw=2.2, color=STRATEGY_COLOURS.get(name),
-                    label=f"{name}: ${values[name].iloc[-1]:,.0f}")
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v/1000:,.0f}k"))
-        ax.set_ylabel("Portfolio value")
-        ax.set_title(title, fontsize=13, pad=10)
-        ax.grid(alpha=0.5)
-        leg = ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="upper left")
-        leg.get_frame().set_alpha(0.95)
-        fig.tight_layout()
-        if save_path:
-            Path(save_path).parent.mkdir(exist_ok=True)
-            fig.savefig(save_path, dpi=150)
-    return fig
-
-
 def main():
     p = argparse.ArgumentParser(description="MPT portfolio analysis")
     p.add_argument("--portfolio", default=str(DEFAULT_PORTFOLIO))
@@ -356,18 +311,7 @@ def main():
         res["summary"].to_csv("outputs/summary.csv")
         res["weights"].to_csv("outputs/weights.csv")
     import matplotlib.pyplot as plt
-    print("\n=== What-if: same money, suggested weights (full period, in-sample) ===\n",
-          format_bt_stats(res["bt_stats"]))
-    if res["oos"]:
-        print(f"\n=== Out-of-sample: weights fitted up to {res['oos']['fit_end']:%Y-%m-%d}, "
-              f"tested from {res['oos']['test_start']:%Y-%m-%d} ===\n", format_bt_stats(res["oos"]["stats"]))
-
     plot_results(res, save=a.save)
-    plot_backtest(res["backtest"], "What if you had started with the suggested weights? (in-sample)",
-                  "outputs/whatif_in_sample.png" if a.save else None)
-    if res["oos"]:
-        plot_backtest(res["oos"]["values"], "Out-of-sample: weights fitted on earlier data only",
-                      "outputs/whatif_out_of_sample.png" if a.save else None)
     plt.show()
 
 
@@ -375,6 +319,7 @@ def main():
 # Streamlit page (used automatically when run with `streamlit run app.py`)
 # --------------------------------------------------------------------------- #
 def run_streamlit():
+    import re
     import streamlit as st
 
     st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
@@ -385,90 +330,189 @@ def run_streamlit():
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
 
-    # ---- Step 1: portfolio file (shown first, needs no internet) ----
+    usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
+
+    # ---- Original portfolio (from data/portfolio.csv) ----
     st.caption(f"Portfolio file: `{DEFAULT_PORTFOLIO}`")
     if not DEFAULT_PORTFOLIO.exists():
         st.error("data/portfolio.csv was not found. Create a folder named `data` next to app.py "
                  "and put portfolio.csv inside it.")
         st.stop()
     try:
-        holdings = load_portfolio()
+        orig = load_portfolio()
     except Exception as e:
         st.error(f"portfolio.csv could not be read (is it empty or missing columns?): {e}")
         st.stop()
 
-    st.subheader("Holdings")
+    st.subheader("Original portfolio")
     c1, c2, c3 = st.columns(3)
-    c1.metric("Market value", f"${holdings['market_value'].sum():,.0f}")
-    c2.metric("Total gain", f"${holdings['gain'].sum():,.0f}")
-    c3.metric("Largest position", f"{holdings['weight'].idxmax()} ({holdings['weight'].max():.0%})")
+    c1.metric("Market value", f"${orig['market_value'].sum():,.0f}")
+    c2.metric("Total gain", f"${orig['gain'].sum():,.0f}")
+    c3.metric("Largest position", f"{orig['weight'].idxmax()} ({orig['weight'].max():.0%})")
     st.dataframe(
-        holdings[["company", "shares", "purchase_price", "current_price", "market_value", "gain_pct", "weight"]]
+        orig[["company", "shares", "purchase_price", "current_price", "market_value", "gain_pct", "weight"]]
         .style.format({"purchase_price": "${:,.2f}", "current_price": "${:,.2f}",
                        "market_value": "${:,.0f}", "gain_pct": "{:.0%}", "weight": "{:.1%}"}),
         width="stretch",
     )
 
-    # ---- Step 2: price download + MPT (can be slow or fail; says so) ----
+    # ---- Build your portfolio: budget, remove, add ----
+    st.subheader("Build your portfolio")
+    st.caption("Set a budget, remove stocks, or add new ones. Everything below updates to show how the "
+               "MPT numbers change compared with your original portfolio.")
+    b1, b2 = st.columns(2)
+    budget = b1.number_input("Total budget ($)", min_value=1000.0, value=float(round(orig["market_value"].sum())),
+                             step=1000.0, format="%.0f", key="budget")
+    remove = b2.multiselect("Remove stocks", list(orig.index), key="remove")
+    raw = st.text_input("Add stocks (tickers separated by commas)", placeholder="e.g. NVDA, MSFT, JPM", key="add_raw")
+    mode = st.radio("Starting weights", ["Keep my current mix (new stocks get 5% each)", "Equal weight"],
+                    horizontal=True, key="mode")
+
+    new, invalid, dup = [], [], []
+    for t in [t for t in re.split(r"[,\s;]+", raw.upper()) if t]:
+        if not re.fullmatch(r"[A-Z0-9.\-]{1,10}", t):
+            invalid.append(t)
+        elif t in orig.index:
+            dup.append(t)
+        elif t not in new:
+            new.append(t)
+    if invalid:
+        st.warning(f"Ignored (not a valid ticker format): {', '.join(invalid)}")
+    if dup:
+        st.info(f"Already in your portfolio: {', '.join(dup)}. Change them in the weights table instead.")
+
     @st.cache_data(show_spinner=False, ttl=3600)
-    def get_returns(tickers: tuple, yrs: int) -> pd.DataFrame:
-        return fetch_returns(list(tickers), yrs)
+    def get_prices(tickers: tuple, yrs: int) -> pd.DataFrame:
+        return fetch_prices(list(tickers), yrs)
 
     try:
         with st.spinner("Downloading price history from Yahoo Finance (can take up to a minute)..."):
-            returns = get_returns(tuple(holdings.index), years)
-        with st.spinner("Running optimisation..."):
-            res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns)
+            prices = get_prices(tuple(list(orig.index) + new), years)
     except Exception as e:
-        st.error("Price download or analysis failed. Holdings above are loaded from your CSV, "
-                 "but the MPT results need price history.")
+        st.error("Price download failed, so the MPT results can't be calculated.")
         st.exception(e)
         st.info("Yahoo Finance sometimes rate-limits cloud servers. Wait a minute and use "
                 "**Rerun** from the menu (top right).")
         st.stop()
 
-    st.subheader("Current vs optimised portfolios")
-    st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+    bad = [t for t in new if t not in prices.columns]
+    if bad:
+        st.warning(f"No price data found for: {', '.join(bad)}. They were skipped.")
+    new = [t for t in new if t in prices.columns]
+    gone = [t for t in orig.index if t not in prices.columns]
+    if gone:
+        st.error(f"No price data came back for your holdings: {', '.join(gone)}. Try Rerun.")
+        st.stop()
+
+    kept = [t for t in orig.index if t not in remove]
+    tickers = kept + new
+    n = len(tickers)
+    if n < 2:
+        st.error("Keep at least 2 stocks. MPT needs more than one asset.")
+        st.stop()
+    if max_w * n < 1:
+        st.error(f"With {n} stocks the max weight must be at least {1 / n:.0%}. "
+                 "Raise 'Max weight per stock' in the sidebar or add more stocks.")
+        st.stop()
+
+    universe = list(orig.index) + new
+    returns = prices_to_returns(prices, universe)
+    if len(returns) < 60:
+        st.error("Not enough overlapping price history for these stocks. Try removing the newest one.")
+        st.stop()
+    span = (returns.index[-1] - returns.index[0]).days / 365.25
+    st.caption(f"Analysis window: {returns.index[0]:%d %b %Y} to {returns.index[-1]:%d %b %Y} "
+               f"({span:.1f} years). Original and new portfolios are compared over this same window.")
+    if span < years - 0.5:
+        st.warning(f"The window is shorter than the {years} years you chose because one of the stocks "
+                   "has a shorter price history.")
+
+    latest = prices.ffill().iloc[-1]
+    price = pd.Series({t: orig.at[t, "current_price"] if t in orig.index else float(latest[t]) for t in tickers})
+    company = pd.Series({t: orig.at[t, "company"] if t in orig.index else t for t in tickers})
+    purchase = pd.Series({t: orig.at[t, "purchase_price"] if t in orig.index else float(latest[t]) for t in tickers})
+
+    seed = seed_weights(kept, new, orig["weight"], equal=(mode == "Equal weight"))
+    editor_df = pd.DataFrame({"Company": company, "Price ($)": price,
+                              "Weight (%)": (seed.reindex(tickers) * 100).round(2)}, index=tickers)
+    editor_df.index.name = "Ticker"
+    st.markdown("**Weights** (edit the Weight column; it is scaled to 100% automatically)")
+    edited = st.data_editor(
+        editor_df, key=f"weights|{mode}|{','.join(tickers)}", disabled=["Company", "Price ($)"],
+        column_config={"Price ($)": st.column_config.NumberColumn(format="$%.2f"),
+                       "Weight (%)": st.column_config.NumberColumn(min_value=0.0, max_value=100.0,
+                                                                   step=0.5, format="%.2f")},
+        width="stretch",
+    )
+    w_in = pd.to_numeric(edited["Weight (%)"], errors="coerce").fillna(0).clip(lower=0)
+    if w_in.sum() <= 0:
+        st.error("All weights are zero. Give at least one stock a weight.")
+        st.stop()
+    weights = w_in / w_in.sum()
+    st.caption(f"Weights you entered add up to {w_in.sum():.1f}% and are scaled to 100%.")
+    if (weights > max_w + 1e-9).any():
+        st.info("Some weights are above the sidebar max weight. That cap only applies to the optimised "
+                "Min Variance and Max Sharpe portfolios, not to your own weights.")
+
+    mod = make_holdings(weights, price, company, purchase, budget)
+    mu_o, cov_o = annual_stats(returns[list(orig.index)])
+    o_ret, o_vol, o_sh = portfolio_perf(orig["weight"].values, mu_o, cov_o, rf)
+
+    try:
+        with st.spinner("Running optimisation..."):
+            res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns[tickers],
+                               holdings=mod, label="Your portfolio")
+    except Exception as e:
+        st.error("The optimisation failed for this combination of stocks and settings.")
+        st.exception(e)
+        st.stop()
+
+    y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
+
+    # ---- Results ----
+    st.subheader("Original vs your portfolio")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
+    m2.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
+    m3.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
+    m4.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
+    cmp = pd.DataFrame({"Return": [o_ret, y_ret], "Volatility": [o_vol, y_vol], "Sharpe": [o_sh, y_sh]},
+                       index=["Original portfolio", "Your portfolio"])
+    st.dataframe(cmp.style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
                  width="stretch")
 
+    st.subheader("What changed")
+    rows = []
+    for t in list(orig.index) + new:
+        in_o, in_n = t in orig.index, t in tickers
+        rows.append({
+            "Ticker": t,
+            "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
+            "Original weight": orig.at[t, "weight"] if in_o else 0.0,
+            "New weight": weights[t] if in_n else 0.0,
+            "Original value ($)": orig.at[t, "market_value"] if in_o else 0.0,
+            "New value ($)": mod.at[t, "market_value"] if in_n else 0.0,
+            "New shares": mod.at[t, "shares"] if in_n else 0.0,
+        })
+    chg = pd.DataFrame(rows).set_index("Ticker")
+    chg["Weight change"] = chg["New weight"] - chg["Original weight"]
+    st.dataframe(
+        chg.style.format({"Original weight": "{:.1%}", "New weight": "{:.1%}", "Weight change": "{:+.1%}",
+                          "Original value ($)": usd, "New value ($)": usd, "New shares": "{:,.2f}"}),
+        width="stretch",
+    )
+
+    st.subheader("Optimised portfolios for your stocks")
+    st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                 width="stretch")
     left, right = st.columns([3, 2])
     with left:
-        st.pyplot(plot_results(res))
+        st.pyplot(plot_results(res, extra={"Original portfolio": (o_vol, o_ret)}))
     with right:
-        st.markdown("**Weights and suggested rebalance**")
-        st.dataframe(
-            res["weights"].style.format({"Current": "{:.1%}", "Min Variance": "{:.1%}",
-                                         "Max Sharpe": "{:.1%}", "Rebalance to Max Sharpe ($)": lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"}),
-            width="stretch",
-        )
-
-    st.subheader("What if you had rebalanced?")
-    st.caption(f"Starts with your current total value (${holdings['market_value'].sum():,.0f}) invested on day 1 "
-               "in each weight set and held with no further trades. 'Current' means today's mix.")
-    tab_in, tab_out = st.tabs(["In-sample (full period)", "Out-of-sample (more realistic)"])
-    with tab_in:
-        bs = res["bt_stats"]
-        gap = bs.loc["Max Sharpe", "Final value"] - bs.loc["Current", "Final value"]
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Current mix would be", f"${bs.loc['Current', 'Final value']:,.0f}")
-        m2.metric("Max Sharpe weights would be", f"${bs.loc['Max Sharpe', 'Final value']:,.0f}",
-                  f"{'+' if gap >= 0 else '-'}${abs(gap):,.0f} vs current")
-        m3.metric("Min Variance weights would be", f"${bs.loc['Min Variance', 'Final value']:,.0f}")
-        st.pyplot(plot_backtest(res["backtest"], "What if you had started with the suggested weights?"))
-        st.dataframe(bs.style.format(BT_STYLE), width="stretch")
-        st.warning("These weights were chosen using this same price history, so the result looks better than "
-                   "it could have in real life (look-ahead bias). See the out-of-sample tab for a fairer test.")
-    with tab_out:
-        oos = res["oos"]
-        if oos is None:
-            st.info("Out-of-sample test could not be run for these settings.")
-        else:
-            st.caption(f"Weights chosen using data up to {oos['fit_end']:%d %b %Y} only, then tested from "
-                       f"{oos['test_start']:%d %b %Y} on prices the optimiser never saw.")
-            st.pyplot(plot_backtest(oos["values"], "Out-of-sample: weights fitted on earlier data only"))
-            st.dataframe(oos["stats"].style.format(BT_STYLE), width="stretch")
-            st.dataframe(oos["weights"].style.format("{:.1%}"), width="stretch")
-            st.caption("Past performance does not predict future results. Not financial advice.")
+        st.markdown(f"**Weights and suggested rebalance (budget ${budget:,.0f})**")
+        fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
+        fmt["Rebalance to Max Sharpe ($)"] = usd
+        st.dataframe(res["weights"].style.format(fmt), width="stretch")
 
     st.subheader("Correlation matrix")
     st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
