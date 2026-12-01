@@ -562,12 +562,216 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    tab_mpt, tab_var, tab_factor = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction"])
     tab_mpt, tab_var, tab_factor, tab_egarch = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction", "EGARCH volatility"])
 
     with tab_mpt:
         st.subheader("Original vs your portfolio")
-@@ -775,6 +775,174 @@
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total value", usd(total), f"{usd(total - o_total)} vs original")
+        m2.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
+        m3.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
+        m4.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
+        m5.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
+        cmp = pd.DataFrame({"Return": [o_ret, y_ret], "Volatility": [o_vol, y_vol], "Sharpe": [o_sh, y_sh]},
+                           index=["Original portfolio", "Your portfolio"])
+        st.dataframe(cmp.style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                     width="stretch")
+
+        st.subheader("What changed")
+        rows = []
+        for t in all_t:
+            in_o, in_n = t in orig.index, t in active
+            if not in_o and not in_n:
+                continue
+            rows.append({
+                "Ticker": t,
+                "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
+                "Original shares": float(orig.at[t, "shares"]) if in_o else 0.0,
+                "New shares": float(shares[t]) if in_n else 0.0,
+                "Original value ($)": float(o_value[t]) if in_o else 0.0,
+                "New value ($)": float(mod.at[t, "market_value"]) if in_n else 0.0,
+                "Original weight": float(o_w[t]) if in_o else 0.0,
+                "New weight": float(weights[t]) if in_n else 0.0,
+            })
+        chg = pd.DataFrame(rows).set_index("Ticker")
+        chg["Weight change"] = chg["New weight"] - chg["Original weight"]
+        st.dataframe(
+            chg.style.format({"Original shares": "{:,.2f}", "New shares": "{:,.2f}", "Original value ($)": usd,
+                              "New value ($)": usd, "Original weight": "{:.1%}", "New weight": "{:.1%}",
+                              "Weight change": "{:+.1%}"}),
+            width="stretch",
+        )
+
+        st.subheader("Optimised portfolios for your stocks")
+        st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                     width="stretch")
+        left, right = st.columns([3, 2])
+        with left:
+            st.pyplot(plot_results(res, extra={"Original portfolio": (o_vol, o_ret)}))
+        with right:
+            st.markdown(f"**Weights and suggested rebalance (value ${total:,.0f})**")
+            fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
+            fmt["Rebalance to Max Sharpe ($)"] = usd
+            st.dataframe(res["weights"].style.format(fmt), width="stretch")
+
+        st.subheader("Correlation matrix")
+        st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
+                     width="stretch")
+        st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
+
+    with tab_var:
+        st.caption("Parametric (variance-covariance) Value at Risk in dollars, for the same stocks, shares and "
+                   "latest prices as above. Assumes normally distributed returns with zero mean.")
+        v1, v2, _ = st.columns([1.2, 1.2, 4])
+        conf = v1.selectbox("Confidence level", [0.90, 0.95, 0.99], index=1,
+                            format_func=lambda c: f"{c:.0%}", key="var_conf")
+        horizon = int(v2.number_input("Horizon (days)", min_value=1, max_value=30, value=1, step=1, key="var_h"))
+
+        val_now = pd.Series({t: shares[t] * price[t] for t in active})
+        vr = var_analysis(returns[active], val_now, conf, horizon)
+        vr_o = var_analysis(returns[list(orig.index)], o_value, conf, horizon)
+        delta = vr["portfolio_var"] - vr_o["portfolio_var"]
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric(f"Portfolio VaR ({conf:.0%}, {horizon}d)", usd(vr["portfolio_var"]))
+        k2.metric("VaR as % of value", f"{vr['portfolio_var'] / total:.2%}")
+        k3.metric("Original portfolio VaR", usd(vr_o["portfolio_var"]))
+        k4.metric("Incremental VaR of your changes", f"{'+' if delta >= 0 else '-'}${abs(delta):,.0f}",
+                  f"{delta / vr_o['portfolio_var']:+.1%} vs original", delta_color="inverse")
+        k5.metric("Diversification benefit", usd(vr["diversification_benefit"]))
+
+        tbl = vr["table"].copy()
+        tbl.insert(0, "Status", ["Added" if t not in orig.index else "Kept" for t in tbl.index])
+        tbl.index.name = "Ticker"
+        st.dataframe(
+            tbl.style.format({"Value ($)": usd, "Weight": "{:.1%}", "Marginal VaR (per $1,000)": "${:,.2f}",
+                              "Component VaR ($)": usd, "% of VaR": "{:.1%}", "Incremental VaR ($)": usd,
+                              "Standalone VaR ($)": usd}),
+            width="stretch",
+        )
+        st.caption(f"Component VaR adds up to the portfolio VaR ({usd(tbl['Component VaR ($)'].sum())}). "
+                   "Stocks whose % of VaR is bigger than their weight add more risk than their size suggests.")
+        st.pyplot(plot_var_contribution(vr["table"]))
+
+        with st.expander("What do these three measures mean?"):
+            st.markdown(
+                "- **Marginal VaR**: how much the portfolio VaR rises if you put one more $1,000 into that stock "
+                "(a rate of change).\n"
+                "- **Component VaR**: that stock's share of today's portfolio VaR (marginal VaR x position size). "
+                "The components add up exactly to the portfolio VaR.\n"
+                "- **Incremental VaR**: the exact change in portfolio VaR from holding the whole position "
+                "versus not holding it at all. It is close to Component VaR for small positions and differs for large ones.\n"
+                "- **Standalone VaR**: the stock's VaR on its own. Their sum minus portfolio VaR is the diversification benefit.\n\n"
+                "VaR is the loss you would not expect to exceed at the chosen confidence over the horizon. "
+                "The normal-distribution assumption tends to understate the risk of extreme days."
+            )
+
+
+    with tab_factor:
+        st.subheader("Fama-French 5-factor exposures and factor-based construction")
+        st.caption("Academic daily Fama-French factors (Mkt-RF, SMB, HML, RMW, CMA). Stock returns are converted to excess returns using the daily RF column. Factor data are percentages in the CSV and are converted to decimals by the loader.")
+
+        factor_years = st.slider(
+            "Factor regression lookback (years)", min_value=1, max_value=10, value=5, step=1,
+            help="Limits the available stock and Fama-French observations to the selected trailing period.",
+            key="factor_lookback_years",
+        )
+        ff_path = Path(__file__).parent / "data" / "F-F_Research_Data_5_Factors_2x3_daily.csv"
+        if not ff_path.exists():
+            ff_path = Path(__file__).parent / "F-F_Research_Data_5_Factors_2x3_daily.csv"
+        try:
+            with st.spinner("Loading Fama-French data, downloading stock returns and estimating HAC regressions..."):
+                factor_asset_returns_raw = fetch_asset_returns(active, min(factor_years, 10))
+                ff_factors_all, ff_rf_all = load_fama_french_data(ff_path)
+                ff_latest_date = ff_factors_all.index.max()
+                market_latest_date = factor_asset_returns_raw.index.max()
+                if ff_latest_date < market_latest_date:
+                    st.warning(f"The Fama-French file currently ends on {ff_latest_date:%d %b %Y}, while Yahoo Finance stock prices extend to {market_latest_date:%d %b %Y}. The regression uses only common dates.")
+                cutoff = min(market_latest_date, ff_latest_date) - pd.DateOffset(years=factor_years)
+                ff_factors_all = ff_factors_all.loc[ff_factors_all.index >= cutoff]
+                ff_rf_all = ff_rf_all.loc[ff_rf_all.index >= cutoff]
+                factor_asset_returns, factor_returns, factor_rf = prepare_excess_returns(
+                    factor_asset_returns_raw, ff_factors_all, ff_rf_all
+                )
+                # Keep raw total returns for portfolio optimisation; only the
+                # regression dependent variable is converted to excess returns.
+                factor_asset_returns_total = factor_asset_returns_raw.loc[factor_asset_returns.index]
+                betas, factor_diagnostics = estimate_factor_exposures(
+                    factor_asset_returns, factor_returns, min_observations=252
+                )
+        except Exception as e:
+            st.error("Fama-French data loading or factor regression failed.")
+            st.exception(e)
+            st.info("Check that the CSV is committed at data/F-F_Research_Data_5_Factors_2x3_daily.csv and contains Date, Mkt-RF, SMB, HML, RMW, CMA and RF columns.")
+            st.stop()
+
+        st.caption(
+            f"Regression sample: {factor_asset_returns.index.min():%d %b %Y} to "
+            f"{factor_asset_returns.index.max():%d %b %Y} | "
+            f"{len(factor_asset_returns):,} daily observations | "
+            f"Fama-French source: {ff_path.name} | requested lookback: {factor_years} year(s)."
+        )
+        st.caption("Model: Rᵢ − RF = α + βₘ(Mkt−RF) + βₛSMB + βₕHML + βᵣRMW + β𝚌CMA + ε. HAC/Newey-West standard errors are used for inference.")
+
+        current_factor_weights = pd.Series(weights, index=weights.index)
+        current_exposure = portfolio_factor_exposure(current_factor_weights, betas)
+        fc1, fc2 = st.columns(2)
+        with fc1:
+            st.markdown("**Stock-level factor exposures (regression betas)**")
+            st.dataframe(betas.style.format("{:.3f}"), width="stretch")
+        with fc2:
+            st.markdown("**Current portfolio factor exposures**")
+            st.dataframe(current_exposure.rename("Current exposure").to_frame().style.format("{:.3f}"), width="stretch")
+        st.markdown("**Regression diagnostics (HAC/Newey-West)**")
+        st.dataframe(factor_diagnostics.style.format({"Alpha (daily)": "{:.4%}", "Alpha (annualised, arithmetic)": "{:.2%}", "R-squared": "{:.3f}", "Adjusted R-squared": "{:.3f}", "Residual volatility (annualised)": "{:.2%}"}), width="stretch")
+        with st.expander("How to interpret statistical significance"):
+            st.markdown("Each factor p-value tests whether that stock's estimated beta is statistically different from zero. A low p-value is evidence of a non-zero historical exposure, not proof that the exposure will persist. HAC standard errors address heteroskedasticity and autocorrelation in residuals; they do not remove multicollinearity, omitted-variable bias or beta estimation error.")
+
+        st.divider()
+        st.markdown("**Construct a factor-aware portfolio**")
+        mode_label = st.radio("Construction approach", ["Factor neutral", "Smart beta"], horizontal=True, key="factor_mode")
+        factor_mode = "neutral" if mode_label == "Factor neutral" else "smart_beta"
+        objective = st.selectbox("Optimisation objective", ["Minimum volatility", "Maximum Sharpe"], key="factor_objective")
+        factor_tolerance = st.slider("Exposure tolerance", 0.05, 0.50, 0.15, 0.05, help="Allowed deviation around each target beta.", key="factor_tol")
+        target_exposures = {}
+        if factor_mode == "smart_beta":
+            st.caption("Set desired style-factor tilts. Market (Mkt-RF) exposure is targeted around 1.0.")
+            defaults = {"SMB": 0.15, "HML": 0.15, "RMW": 0.15, "CMA": 0.15}
+            cols = st.columns(4)
+            for col, factor in zip(cols, STYLE_FACTORS):
+                target_exposures[factor] = col.number_input(factor, min_value=-1.0, max_value=1.0, value=defaults[factor], step=0.05, key=f"smart_target_{factor}")
+        if st.button("Optimise factor portfolio", type="primary", key="run_factor_opt"):
+            try:
+                factor_weights, target_factor_exposure, factor_stats = construct_factor_portfolio(
+                    factor_asset_returns_total, factor_returns, betas, mode=factor_mode, max_weight=max_w,
+                    risk_free_rate=rf, target_exposures=target_exposures,
+                    tolerance=factor_tolerance, objective=objective, covariance_method="ledoit_wolf",
+                )
+                st.session_state["factor_result"] = {
+                    "weights": factor_weights, "exposures": target_factor_exposure,
+                    "stats": factor_stats, "betas": betas, "factor_returns": factor_returns,
+                }
+            except Exception as e:
+                st.error(str(e))
+
+        factor_result = st.session_state.get("factor_result")
+        if factor_result:
+            fw, fe, fs = factor_result["weights"], factor_result["exposures"], factor_result["stats"]
+            st.markdown("**Factor-optimised portfolio metrics**")
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric("Historical annualised return", f"{fs['Expected return']:.2%}")
+            q2.metric("Annual volatility", f"{fs['Volatility']:.2%}")
+            q3.metric("Sharpe ratio", f"{fs['Sharpe']:.2f}")
+            q4.metric("Covariance estimator", fs["Covariance estimator"])
+            factor_weight_table = pd.DataFrame({"Current weight": current_factor_weights, "Factor portfolio weight": fw, "Change": fw - current_factor_weights}).fillna(0)
+            st.markdown("**Recommended factor portfolio weights**")
+            st.dataframe(factor_weight_table.style.format("{:.2%}"), width="stretch")
+            st.markdown("**Current vs constructed factor exposures**")
+            exposure_compare = pd.DataFrame({"Current": current_exposure, "Factor portfolio": fe, "Target": pd.Series(fs["Targets"])})
+            st.dataframe(exposure_compare.style.format("{:.3f}"), width="stretch")
+            attribution = factor_attribution(fw, betas, factor_result["factor_returns"])
+            st.markdown("**Approximate historical factor contribution**")
+            st.dataframe(attribution.style.format({"Exposure": "{:.3f}", "Annual factor return": "{:.2%}", "Estimated contribution": "{:.2%}"}), width="stretch")
             st.caption("This is a linear beta × average factor-return approximation, not an exact realised portfolio return decomposition or forecast. The optimiser's return estimate is historical arithmetic mean annualised; it is not a prediction.")
 
 
@@ -742,3 +946,12 @@ def run_streamlit():
 def _in_streamlit() -> bool:
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
+
+
+if _in_streamlit():
+    run_streamlit()
+elif __name__ == "__main__":
+    main()
