@@ -1,7 +1,8 @@
-numpy
-pandas
-scipy
-matplotlib
-yfinance
-streamlit
-statsmodels
+numpy>=1.26
+pandas>=2.1
+scipy>=1.11
+matplotlib>=3.8
+yfinance>=0.2.40
+streamlit>=1.36
+statsmodels>=0.14
+scikit-learn>=1.3
