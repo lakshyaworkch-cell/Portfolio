@@ -208,11 +208,71 @@ def estimate_factor_exposures(
         for factor in factors.columns:
             row[f"{factor} HAC SE"] = float(fit.bse[factor])
             row[f"{factor} t-stat"] = float(fit.tvalues[factor])
-            row[f"{factor} p-value"] = float(fit.pvalues[factor])
+            factor_p_value = float(fit.pvalues[factor])
+            row[f"{factor} p-value"] = factor_p_value
+            row[f"{factor} significance"] = (
+                "Significant at 1%" if factor_p_value < 0.01 else
+                "Significant at 5%" if factor_p_value < 0.05 else
+                "Significant at 10%" if factor_p_value < 0.10 else
+                "Not significant at 10%"
+            )
             row[f"{factor} 95% CI lower"] = float(ci.loc[factor, 0])
             row[f"{factor} 95% CI upper"] = float(ci.loc[factor, 1])
         diagnostics[ticker] = row
     return pd.DataFrame.from_dict(betas, orient="index"), pd.DataFrame.from_dict(diagnostics, orient="index")
+
+
+def stock_level_factor_exposure_table(
+    betas: pd.DataFrame, diagnostics: pd.DataFrame
+) -> pd.DataFrame:
+    """Return one row per company-factor pair with beta, HAC inference and significance.
+
+    The p-values are the Newey-West HAC-adjusted coefficient p-values produced by
+    estimate_factor_exposures(). Significance labels use 1%, 5%, and 10% thresholds.
+    """
+    if not isinstance(betas, pd.DataFrame) or betas.empty:
+        raise ValueError("betas must be a non-empty DataFrame.")
+    if not isinstance(diagnostics, pd.DataFrame) or diagnostics.empty:
+        raise ValueError("diagnostics must be a non-empty DataFrame.")
+
+    rows = []
+    for company in betas.index:
+        if company not in diagnostics.index:
+            raise ValueError(f"Missing regression diagnostics for {company}.")
+        for factor in betas.columns:
+            p_col = f"{factor} p-value"
+            se_col = f"{factor} HAC SE"
+            t_col = f"{factor} t-stat"
+            lower_col = f"{factor} 95% CI lower"
+            upper_col = f"{factor} 95% CI upper"
+            if p_col not in diagnostics.columns:
+                raise ValueError(f"Missing '{p_col}' in diagnostics.")
+
+            p_value = float(diagnostics.loc[company, p_col])
+            significance = (
+                "Significant at 1%" if p_value < 0.01 else
+                "Significant at 5%" if p_value < 0.05 else
+                "Significant at 10%" if p_value < 0.10 else
+                "Not significant at 10%"
+            )
+            row = {
+                "Company": company,
+                "Factor": factor,
+                "Regression beta": float(betas.loc[company, factor]),
+                "p-value": p_value,
+                "Significance": significance,
+            }
+            for column, output_name in (
+                (se_col, "HAC standard error"),
+                (t_col, "t-statistic"),
+                (lower_col, "95% CI lower"),
+                (upper_col, "95% CI upper"),
+            ):
+                if column in diagnostics.columns:
+                    row[output_name] = float(diagnostics.loc[company, column])
+            rows.append(row)
+
+    return pd.DataFrame(rows)
 
 
 def portfolio_factor_exposure(weights: pd.Series, betas: pd.DataFrame) -> pd.Series:
