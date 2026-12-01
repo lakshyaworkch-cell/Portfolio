@@ -112,50 +112,93 @@ def estimate_factor_exposures(
     factor_returns: pd.DataFrame,
     min_observations: int = 60,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Estimate daily OLS factor betas for each stock.
+    """Estimate OLS factor betas and HAC/Newey-West statistical diagnostics.
 
-    Returns (betas, diagnostics). Regression includes an intercept. Standard errors
-    and p-values are not calculated in this implementation.
+    Returns
+    -------
+    betas : DataFrame
+        One row per asset and one column per factor.
+    diagnostics : DataFrame
+        Regression fit statistics plus each factor's HAC robust standard error,
+        t-statistic, two-sided p-value, and 95% confidence interval.
+
+    Each p-value tests H0: the corresponding factor beta equals zero. HAC
+    standard errors allow for heteroskedasticity and autocorrelation in daily
+    regression residuals; they do not eliminate model or proxy limitations.
     """
+    import statsmodels.api as sm
+
+    if not isinstance(asset_returns, pd.DataFrame) or asset_returns.empty:
+        raise ValueError("asset_returns must be a non-empty DataFrame.")
+    if not isinstance(factor_returns, pd.DataFrame) or factor_returns.empty:
+        raise ValueError("factor_returns must be a non-empty DataFrame.")
+    if not isinstance(min_observations, int) or min_observations < 1:
+        raise ValueError("min_observations must be a positive integer.")
+
     common = asset_returns.index.intersection(factor_returns.index)
     if len(common) == 0:
         raise ValueError("No overlapping dates between stock returns and factor returns.")
 
-    ydf = asset_returns.loc[common].sort_index()
-    xdf = factor_returns.loc[common].sort_index()
+    ydf = asset_returns.loc[common].sort_index().apply(pd.to_numeric, errors="coerce")
+    xdf = factor_returns.loc[common].sort_index().apply(pd.to_numeric, errors="coerce")
+    if xdf.columns.duplicated().any():
+        raise ValueError("factor_returns contains duplicate factor columns.")
+
+    factor_names = list(xdf.columns)
     rows: dict[str, np.ndarray] = {}
     diagnostics: dict[str, dict] = {}
 
-    x_values = xdf.to_numpy(dtype=float)
-    X = np.column_stack([np.ones(len(xdf)), x_values])
-    required = max(min_observations, X.shape[1] * 5)
-
     for ticker in ydf.columns:
-        y = ydf[ticker].to_numpy(dtype=float)
-        valid = np.isfinite(y) & np.isfinite(X).all(axis=1)
-        n_obs = int(valid.sum())
+        regression_data = pd.concat(
+            [ydf[ticker].rename("asset_return"), xdf], axis=1
+        ).replace([np.inf, -np.inf], np.nan).dropna()
+        n_obs = len(regression_data)
+        required = max(min_observations, (len(factor_names) + 1) * 5)
         if n_obs < required:
             raise ValueError(
-                f"Only {n_obs} overlapping observations for {ticker}; "
+                f"Only {n_obs} valid overlapping observations for {ticker}; "
                 f"at least {required} are required. Try a longer lookback."
             )
 
-        coef, _, rank, _ = np.linalg.lstsq(X[valid], y[valid], rcond=None)
-        fitted = X[valid] @ coef
-        residuals = y[valid] - fitted
-        total_ss = np.sum((y[valid] - y[valid].mean()) ** 2)
-        r_squared = 1.0 - np.sum(residuals ** 2) / total_ss if total_ss > 0 else np.nan
+        y = regression_data["asset_return"]
+        X = sm.add_constant(regression_data[factor_names], has_constant="add")
+        if np.linalg.matrix_rank(X.to_numpy(dtype=float)) < X.shape[1]:
+            raise ValueError(
+                f"The factor regression for {ticker} is rank-deficient. "
+                "One or more factor proxies may be redundant or highly collinear."
+            )
 
-        rows[ticker] = coef[1:]
-        diagnostics[ticker] = {
-            "Alpha (daily)": float(coef[0]),
-            "Alpha (annualised, approx.)": float(coef[0] * TRADING_DAYS),
-            "R-squared": float(r_squared),
-            "Observations": n_obs,
-            "Regression rank": int(rank),
+        # Newey-West lag rule of thumb for daily observations.
+        hac_lags = max(1, int(np.floor(4 * (n_obs / 100.0) ** (2.0 / 9.0))))
+        hac_lags = min(hac_lags, n_obs - 1)
+        fitted_model = sm.OLS(y, X).fit(
+            cov_type="HAC", cov_kwds={"maxlags": hac_lags}
+        )
+
+        coef = fitted_model.params
+        rows[ticker] = coef.reindex(factor_names).to_numpy(dtype=float)
+        diag = {
+            "Alpha (daily)": float(coef["const"]),
+            "Alpha (annualised, approx.)": float(coef["const"] * TRADING_DAYS),
+            "Alpha HAC SE": float(fitted_model.bse["const"]),
+            "Alpha t-stat": float(fitted_model.tvalues["const"]),
+            "Alpha p-value": float(fitted_model.pvalues["const"]),
+            "R-squared": float(fitted_model.rsquared),
+            "Adjusted R-squared": float(fitted_model.rsquared_adj),
+            "Observations": int(fitted_model.nobs),
+            "Regression rank": int(np.linalg.matrix_rank(X.to_numpy(dtype=float))),
+            "HAC max lags": int(hac_lags),
         }
+        confidence_intervals = fitted_model.conf_int(alpha=0.05)
+        for factor in factor_names:
+            diag[f"{factor} HAC SE"] = float(fitted_model.bse[factor])
+            diag[f"{factor} t-stat"] = float(fitted_model.tvalues[factor])
+            diag[f"{factor} p-value"] = float(fitted_model.pvalues[factor])
+            diag[f"{factor} 95% CI lower"] = float(confidence_intervals.loc[factor, 0])
+            diag[f"{factor} 95% CI upper"] = float(confidence_intervals.loc[factor, 1])
+        diagnostics[ticker] = diag
 
-    betas = pd.DataFrame.from_dict(rows, orient="index", columns=xdf.columns)
+    betas = pd.DataFrame.from_dict(rows, orient="index", columns=factor_names)
     diagnostic_df = pd.DataFrame.from_dict(diagnostics, orient="index")
     return betas, diagnostic_df
 
