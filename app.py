@@ -380,9 +380,9 @@ def main():
 def run_streamlit():
     import re
     import streamlit as st
-    from factor_based import (fetch_asset_returns, fetch_factor_returns, estimate_factor_exposures,
-                              portfolio_factor_exposure, factor_attribution,
-                              construct_factor_portfolio, STYLE_FACTORS)
+    from factor_based import (fetch_asset_returns, load_fama_french_data, prepare_excess_returns,
+                              estimate_factor_exposures, portfolio_factor_exposure, factor_attribution,
+                              construct_factor_portfolio, STYLE_FACTORS, FF5_COLUMNS)
 
     st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
     st.title("Portfolio Analysis: Modern Portfolio Theory")
@@ -668,157 +668,111 @@ def run_streamlit():
 
 
     with tab_factor:
-        st.subheader("Factor exposures and factor-based construction")
-        st.caption("Factor proxies are ETF-based spreads, not pure academic factor portfolios. "
-                   "Exposures are OLS sensitivities estimated from daily returns.")
+        st.subheader("Fama-French 5-factor exposures and factor-based construction")
+        st.caption("Academic daily Fama-French factors (Mkt-RF, SMB, HML, RMW, CMA). Stock returns are converted to excess returns using the daily RF column. Factor data are percentages in the CSV and are converted to decimals by the loader.")
 
-        # Independent lookback: factor regression history is not restricted by the MPT lookback.
         factor_years = st.slider(
-            "Factor regression lookback (years)",
-            min_value=1, max_value=10, value=5, step=1,
-            help="This independently controls the stock and factor ETF history used for OLS exposures.",
+            "Factor regression lookback (years)", min_value=1, max_value=10, value=5, step=1,
+            help="Limits the available stock and Fama-French observations to the selected trailing period.",
             key="factor_lookback_years",
         )
+        ff_path = Path(__file__).parent / "data" / "F-F_Research_Data_5_Factors_2x3_daily.csv"
+        if not ff_path.exists():
+            ff_path = Path(__file__).parent / "F-F_Research_Data_5_Factors_2x3_daily.csv"
         try:
-            with st.spinner("Downloading stock and factor ETF history and estimating exposures..."):
-                factor_asset_returns = fetch_asset_returns(active, factor_years)
-                factor_returns = fetch_factor_returns(factor_years)
-                common_factor_dates = factor_asset_returns.index.intersection(factor_returns.index)
-                factor_asset_returns = factor_asset_returns.loc[common_factor_dates]
-                factor_returns = factor_returns.loc[common_factor_dates]
-                if len(common_factor_dates) == 0:
-                    raise ValueError("No overlapping stock and factor ETF dates were found.")
+            with st.spinner("Loading Fama-French data, downloading stock returns and estimating HAC regressions..."):
+                factor_asset_returns_raw = fetch_asset_returns(active, min(factor_years, 10))
+                ff_factors_all, ff_rf_all = load_fama_french_data(ff_path)
+                ff_latest_date = ff_factors_all.index.max()
+                market_latest_date = factor_asset_returns_raw.index.max()
+                if ff_latest_date < market_latest_date:
+                    st.warning(f"The Fama-French file currently ends on {ff_latest_date:%d %b %Y}, while Yahoo Finance stock prices extend to {market_latest_date:%d %b %Y}. The regression uses only common dates.")
+                cutoff = min(market_latest_date, ff_latest_date) - pd.DateOffset(years=factor_years)
+                ff_factors_all = ff_factors_all.loc[ff_factors_all.index >= cutoff]
+                ff_rf_all = ff_rf_all.loc[ff_rf_all.index >= cutoff]
+                factor_asset_returns, factor_returns, factor_rf = prepare_excess_returns(
+                    factor_asset_returns_raw, ff_factors_all, ff_rf_all
+                )
+                # Keep raw total returns for portfolio optimisation; only the
+                # regression dependent variable is converted to excess returns.
+                factor_asset_returns_total = factor_asset_returns_raw.loc[factor_asset_returns.index]
                 betas, factor_diagnostics = estimate_factor_exposures(
-                    factor_asset_returns, factor_returns
+                    factor_asset_returns, factor_returns, min_observations=252
                 )
         except Exception as e:
-            st.error("Factor data or exposure estimation failed.")
+            st.error("Fama-French data loading or factor regression failed.")
             st.exception(e)
+            st.info("Check that the CSV is committed at data/F-F_Research_Data_5_Factors_2x3_daily.csv and contains Date, Mkt-RF, SMB, HML, RMW, CMA and RF columns.")
             st.stop()
 
         st.caption(
             f"Regression sample: {factor_asset_returns.index.min():%d %b %Y} to "
             f"{factor_asset_returns.index.max():%d %b %Y} | "
             f"{len(factor_asset_returns):,} daily observations | "
-            f"Requested lookback: {factor_years} year(s)."
+            f"Fama-French source: {ff_path.name} | requested lookback: {factor_years} year(s)."
         )
+        st.caption("Model: Rᵢ − RF = α + βₘ(Mkt−RF) + βₛSMB + βₕHML + βᵣRMW + β𝚌CMA + ε. HAC/Newey-West standard errors are used for inference.")
 
         current_factor_weights = pd.Series(weights, index=weights.index)
         current_exposure = portfolio_factor_exposure(current_factor_weights, betas)
         fc1, fc2 = st.columns(2)
         with fc1:
             st.markdown("**Stock-level factor exposures (regression betas)**")
-            st.dataframe(betas.style.format("{:.2f}"), width="stretch")
+            st.dataframe(betas.style.format("{:.3f}"), width="stretch")
         with fc2:
             st.markdown("**Current portfolio factor exposures**")
-            st.dataframe(current_exposure.rename("Current exposure").to_frame().style.format("{:.2f}"),
-                         width="stretch")
-        st.markdown("**Regression diagnostics**")
-        st.dataframe(
-            factor_diagnostics[[
-                "Alpha (daily)", "Alpha (annualised, approx.)",
-                "Alpha p-value", "R-squared", "Adjusted R-squared",
-                "Observations", "HAC max lags",
-            ]].style.format({
-                "Alpha (daily)": "{:.4%}",
-                "Alpha (annualised, approx.)": "{:.2%}",
-                "Alpha p-value": "{:.4g}",
-                "R-squared": "{:.3f}",
-                "Adjusted R-squared": "{:.3f}",
-            }),
-            width="stretch",
-        )
-
-        st.markdown("**Factor statistical significance — HAC/Newey-West**")
-        significance_rows = []
-        for ticker in betas.index:
-            for factor in betas.columns:
-                p_value = float(factor_diagnostics.loc[ticker, f"{factor} p-value"])
-                significance_rows.append({
-                    "Stock": ticker,
-                    "Factor": factor,
-                    "Beta": float(betas.loc[ticker, factor]),
-                    "Robust SE": float(factor_diagnostics.loc[ticker, f"{factor} HAC SE"]),
-                    "t-stat": float(factor_diagnostics.loc[ticker, f"{factor} t-stat"]),
-                    "p-value": p_value,
-                    "95% CI lower": float(factor_diagnostics.loc[ticker, f"{factor} 95% CI lower"]),
-                    "95% CI upper": float(factor_diagnostics.loc[ticker, f"{factor} 95% CI upper"]),
-                    "Significant at 5%": p_value < 0.05,
-                })
-        significance_df = pd.DataFrame(significance_rows)
-        st.dataframe(
-            significance_df.style.format({
-                "Beta": "{:.3f}", "Robust SE": "{:.3f}",
-                "t-stat": "{:.2f}", "p-value": "{:.4g}",
-                "95% CI lower": "{:.3f}", "95% CI upper": "{:.3f}",
-            }),
-            width="stretch",
-        )
-        st.caption(
-            "Each p-value tests whether that factor beta differs from zero. "
-            "HAC/Newey-West standard errors account for heteroskedasticity and "
-            "autocorrelation. p < 0.05 is marked statistically significant; "
-            "this is evidence about the historical regression, not a guarantee "
-            "of future factor exposure."
-        )
+            st.dataframe(current_exposure.rename("Current exposure").to_frame().style.format("{:.3f}"), width="stretch")
+        st.markdown("**Regression diagnostics (HAC/Newey-West)**")
+        st.dataframe(factor_diagnostics.style.format({"Alpha (daily)": "{:.4%}", "Alpha (annualised, arithmetic)": "{:.2%}", "R-squared": "{:.3f}", "Adjusted R-squared": "{:.3f}", "Residual volatility (annualised)": "{:.2%}"}), width="stretch")
+        with st.expander("How to interpret statistical significance"):
+            st.markdown("Each factor p-value tests whether that stock's estimated beta is statistically different from zero. A low p-value is evidence of a non-zero historical exposure, not proof that the exposure will persist. HAC standard errors address heteroskedasticity and autocorrelation in residuals; they do not remove multicollinearity, omitted-variable bias or beta estimation error.")
 
         st.divider()
         st.markdown("**Construct a factor-aware portfolio**")
-        mode_label = st.radio("Construction approach", ["Factor neutral", "Smart beta"], horizontal=True,
-                              key="factor_mode")
+        mode_label = st.radio("Construction approach", ["Factor neutral", "Smart beta"], horizontal=True, key="factor_mode")
         factor_mode = "neutral" if mode_label == "Factor neutral" else "smart_beta"
-        objective = st.selectbox("Optimisation objective", ["Minimum volatility", "Maximum Sharpe"],
-                                 key="factor_objective")
-        factor_tolerance = st.slider("Exposure tolerance", 0.05, 0.50, 0.15, 0.05,
-                                     help="Allowed deviation around each target exposure.", key="factor_tol")
+        objective = st.selectbox("Optimisation objective", ["Minimum volatility", "Maximum Sharpe"], key="factor_objective")
+        factor_tolerance = st.slider("Exposure tolerance", 0.05, 0.50, 0.15, 0.05, help="Allowed deviation around each target beta.", key="factor_tol")
         target_exposures = {}
         if factor_mode == "smart_beta":
-            st.caption("Set desired style-factor tilts. Market exposure is targeted around 1.0.")
-            defaults = {"Size": 0.15, "Value": 0.15, "Momentum": 0.20,
-                        "Quality": 0.20, "Low Volatility": 0.15}
-            cols = st.columns(5)
+            st.caption("Set desired style-factor tilts. Market (Mkt-RF) exposure is targeted around 1.0.")
+            defaults = {"SMB": 0.15, "HML": 0.15, "RMW": 0.15, "CMA": 0.15}
+            cols = st.columns(4)
             for col, factor in zip(cols, STYLE_FACTORS):
-                target_exposures[factor] = col.number_input(factor, min_value=-1.0, max_value=1.0,
-                                                            value=defaults[factor], step=0.05,
-                                                            key=f"smart_target_{factor}")
+                target_exposures[factor] = col.number_input(factor, min_value=-1.0, max_value=1.0, value=defaults[factor], step=0.05, key=f"smart_target_{factor}")
         if st.button("Optimise factor portfolio", type="primary", key="run_factor_opt"):
             try:
                 factor_weights, target_factor_exposure, factor_stats = construct_factor_portfolio(
-                    returns[active], factor_returns, betas, mode=factor_mode, max_weight=max_w,
+                    factor_asset_returns_total, factor_returns, betas, mode=factor_mode, max_weight=max_w,
                     risk_free_rate=rf, target_exposures=target_exposures,
-                    tolerance=factor_tolerance, objective=objective)
+                    tolerance=factor_tolerance, objective=objective, covariance_method="ledoit_wolf",
+                )
                 st.session_state["factor_result"] = {
                     "weights": factor_weights, "exposures": target_factor_exposure,
-                    "stats": factor_stats, "betas": betas, "factor_returns": factor_returns}
+                    "stats": factor_stats, "betas": betas, "factor_returns": factor_returns,
+                }
             except Exception as e:
                 st.error(str(e))
 
         factor_result = st.session_state.get("factor_result")
         if factor_result:
-            fw = factor_result["weights"]
-            fe = factor_result["exposures"]
-            fs = factor_result["stats"]
+            fw, fe, fs = factor_result["weights"], factor_result["exposures"], factor_result["stats"]
             st.markdown("**Factor-optimised portfolio metrics**")
-            q1, q2, q3 = st.columns(3)
-            q1.metric("Expected annual return", f"{fs['Expected return']:.2%}")
+            q1, q2, q3, q4 = st.columns(4)
+            q1.metric("Historical annualised return", f"{fs['Expected return']:.2%}")
             q2.metric("Annual volatility", f"{fs['Volatility']:.2%}")
             q3.metric("Sharpe ratio", f"{fs['Sharpe']:.2f}")
+            q4.metric("Covariance estimator", fs["Covariance estimator"])
+            factor_weight_table = pd.DataFrame({"Current weight": current_factor_weights, "Factor portfolio weight": fw, "Change": fw - current_factor_weights}).fillna(0)
             st.markdown("**Recommended factor portfolio weights**")
-            factor_weight_table = pd.DataFrame({"Current weight": current_factor_weights,
-                                                "Factor portfolio weight": fw,
-                                                "Change": fw - current_factor_weights}).fillna(0)
             st.dataframe(factor_weight_table.style.format("{:.2%}"), width="stretch")
             st.markdown("**Current vs constructed factor exposures**")
-            exposure_compare = pd.DataFrame({"Current": current_exposure, "Factor portfolio": fe})
-            st.dataframe(exposure_compare.style.format("{:.2f}"), width="stretch")
+            exposure_compare = pd.DataFrame({"Current": current_exposure, "Factor portfolio": fe, "Target": pd.Series(fs["Targets"])})
+            st.dataframe(exposure_compare.style.format("{:.3f}"), width="stretch")
             attribution = factor_attribution(fw, betas, factor_result["factor_returns"])
-            st.markdown("**Estimated factor-return attribution**")
-            st.dataframe(attribution.style.format({"Exposure": "{:.2f}",
-                                                   "Annual factor return": "{:.2%}",
-                                                   "Estimated contribution": "{:.2%}"}),
-                         width="stretch")
-            st.caption("Factor attribution is an approximate historical decomposition, not a forecast. "
-                       "ETF proxy spreads can contain unintended exposures and estimation error.")
+            st.markdown("**Approximate historical factor contribution**")
+            st.dataframe(attribution.style.format({"Exposure": "{:.3f}", "Annual factor return": "{:.2%}", "Estimated contribution": "{:.2%}"}), width="stretch")
+            st.caption("This is a linear beta × average factor-return approximation, not an exact realised portfolio return decomposition or forecast. The optimiser's return estimate is historical arithmetic mean annualised; it is not a prediction.")
 
 
 def _in_streamlit() -> bool:
