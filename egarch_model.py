@@ -1,59 +1,153 @@
-"""EGARCH helper used by app.py. Requires the optional `arch` package."""
+"""
+EGARCH(1,1,1) volatility modelling utilities for the portfolio app.
+
+Input returns must be decimal daily returns (e.g. 0.01 = 1%).
+The arch package expects percentage returns here, so this module scales
+returns by 100 internally and converts volatility estimates back to decimals.
+"""
+
 from __future__ import annotations
+
+import warnings
 import numpy as np
 import pandas as pd
 
 
-def portfolio_return_series(asset_returns: pd.DataFrame, weights: pd.Series) -> pd.Series:
-    aligned = asset_returns.reindex(columns=weights.index).dropna()
-    w = weights.reindex(aligned.columns).astype(float)
-    if aligned.empty or not np.isclose(w.sum(), 1.0):
-        raise ValueError("Need aligned returns and weights summing to one.")
-    return aligned.mul(w, axis=1).sum(axis=1).rename("Portfolio")
-
-
-def fit_egarch(returns: pd.Series, distribution="t", forecast_horizon=10, simulations=1000):
-    """Fit EGARCH(1,1,1); input daily decimal returns, output annualised volatility."""
+def fit_egarch(
+    returns: pd.Series,
+    distribution: str = "t",
+    forecast_horizon: int = 5,
+    simulations: int = 1000,
+    min_observations: int = 250,
+) -> dict:
+    """Fit a zero-mean EGARCH(1,1,1) model and return diagnostics/forecasts."""
     try:
         from arch import arch_model
     except ImportError as exc:
-        raise ImportError("Install the 'arch' package: pip install arch") from exc
+        raise ImportError(
+            "The 'arch' package is required. Add 'arch>=7.2.0' to requirements.txt."
+        ) from exc
+
+    if distribution not in {"normal", "t"}:
+        raise ValueError("distribution must be either 'normal' or 't'.")
+
     y = pd.to_numeric(returns, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
-    if len(y) < 250:
-        raise ValueError("At least 250 daily observations are recommended for EGARCH.")
-    if distribution not in {"t", "normal"}:
-        raise ValueError("distribution must be 't' or 'normal'.")
-    model = arch_model(y * 100.0, mean="Constant", vol="EGARCH", p=1, o=1, q=1,
-                       dist=distribution, rescale=False)
-    result = model.fit(disp="off", show_warning=False)
-    forecast = result.forecast(horizon=int(forecast_horizon), method="simulation",
-                               simulations=int(simulations), reindex=False)
-    variance = forecast.variance.iloc[-1].to_numpy(dtype=float)
-    forecast_ann = np.sqrt(np.maximum(variance, 0)) / 100.0 * np.sqrt(252)
-    conditional = pd.Series(np.asarray(result.conditional_volatility)/100.0*np.sqrt(252),
-                            index=y.index, name="Conditional annualised volatility")
-    params = result.params
+    if len(y) < min_observations:
+        raise ValueError(
+            f"Need at least {min_observations} valid daily observations; found {len(y)}."
+        )
+
+    # Scaling to percentage points improves numerical stability in arch.
+    y_pct = y * 100.0
+    model = arch_model(
+        y_pct,
+        mean="Zero",
+        vol="EGARCH",
+        p=1,
+        o=1,
+        q=1,
+        dist=distribution,
+        rescale=False,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fitted = model.fit(disp="off", show_warning=False)
+
+    if getattr(fitted, "convergence_flag", 0) != 0:
+        raise RuntimeError(
+            f"EGARCH optimiser did not converge (code {fitted.convergence_flag})."
+        )
+
+    horizon = int(forecast_horizon)
+    if not 1 <= horizon <= 20:
+        raise ValueError("forecast_horizon must be between 1 and 20 days.")
+
+    # EGARCH multi-step forecasts require simulation in arch.
+    if horizon == 1:
+        forecast = fitted.forecast(horizon=1, reindex=False)
+    else:
+        forecast = fitted.forecast(
+            horizon=horizon,
+            method="simulation",
+            simulations=max(200, int(simulations)),
+            reindex=False,
+        )
+
+    # Variance is in percentage-points squared. Convert to decimal volatility.
+    variance_pct2 = forecast.variance.iloc[-1].to_numpy(dtype=float)
+    forecast_daily_vol = np.sqrt(np.maximum(variance_pct2, 0.0)) / 100.0
+    forecast_annual_vol = forecast_daily_vol * np.sqrt(252.0)
+
+    conditional_daily_vol = pd.Series(
+        np.asarray(fitted.conditional_volatility, dtype=float) / 100.0,
+        index=y.index,
+        name="Conditional daily volatility",
+    )
+    conditional_annual_vol = conditional_daily_vol * np.sqrt(252.0)
+    conditional_annual_vol.name = "Conditional annualised volatility"
+
+    params = fitted.params
+    gamma = float(params.get("gamma[1]", np.nan))
+
+    diagnostics = {
+        "Observations": int(fitted.nobs),
+        "Log likelihood": float(fitted.loglikelihood),
+        "AIC": float(fitted.aic),
+        "BIC": float(fitted.bic),
+        "Omega": float(params.get("omega", np.nan)),
+        "Alpha (shock magnitude)": float(params.get("alpha[1]", np.nan)),
+        "Gamma (asymmetry)": gamma,
+        "Beta (volatility persistence)": float(params.get("beta[1]", np.nan)),
+        "Degrees of freedom": float(params.get("nu", np.nan)),
+        "Last conditional annualised volatility": float(conditional_annual_vol.iloc[-1]),
+        "Forecast annualised volatility": float(forecast_annual_vol[-1]),
+    }
+
     return {
-        "conditional_volatility": conditional,
-        "forecast_annualised_volatility": forecast_ann,
-        "omega": float(params.get("omega", np.nan)),
-        "alpha": float(params.get("alpha[1]", np.nan)),
-        "gamma": float(params.get("gamma[1]", np.nan)),
-        "beta": float(params.get("beta[1]", np.nan)),
-        "degrees_of_freedom": float(params.get("nu", np.nan)),
-        "log_likelihood": float(result.loglikelihood),
-        "aic": float(result.aic),
-        "bic": float(result.bic),
-        "convergence_flag": int(result.convergence_flag),
+        "fit": fitted,
+        "conditional_volatility": conditional_annual_vol,
+        "forecast_daily_volatility": forecast_daily_vol,
+        "forecast_annualised_volatility": forecast_annual_vol,
+        "forecast_horizon": horizon,
+        "diagnostics": diagnostics,
+        "params": params,
+        "gamma": gamma,
+        "distribution": distribution,
     }
 
 
-def egarch_results_table(results):
-    rows = {}
-    for name, r in results.items():
-        rows[name] = {k: r.get(k, np.nan) for k in [
-            "omega", "alpha", "gamma", "beta", "degrees_of_freedom",
-            "log_likelihood", "aic", "bic", "convergence_flag"]}
-        rows[name]["Last conditional annualised volatility"] = float(r["conditional_volatility"].iloc[-1])
-        rows[name]["Forecast annualised volatility"] = float(r["forecast_annualised_volatility"][-1])
-    return pd.DataFrame.from_dict(rows, orient="index")
+def portfolio_return_series(
+    asset_returns: pd.DataFrame,
+    weights: pd.Series,
+) -> pd.Series:
+    """
+    Build a daily fixed-weight portfolio return series.
+
+    This assumes the portfolio is rebalanced to the supplied weights each day.
+    """
+    common = [ticker for ticker in weights.index if ticker in asset_returns.columns]
+    if not common:
+        raise ValueError("No overlap between portfolio weights and return columns.")
+
+    w = weights.reindex(common).astype(float)
+    if not np.isfinite(w.to_numpy()).all() or w.sum() <= 0:
+        raise ValueError("Portfolio weights must be finite and have a positive sum.")
+    w = w / w.sum()
+
+    aligned = asset_returns[common].replace([np.inf, -np.inf], np.nan).dropna(how="any")
+    if aligned.empty:
+        raise ValueError("No complete daily return observations for the portfolio.")
+
+    portfolio_returns = aligned.mul(w, axis=1).sum(axis=1)
+    portfolio_returns.name = "Portfolio"
+    return portfolio_returns
+
+
+def egarch_results_table(results: dict[str, dict]) -> pd.DataFrame:
+    """Create a compact diagnostics table from successful model fits."""
+    if not results:
+        return pd.DataFrame()
+    return pd.DataFrame(
+        {name: item["diagnostics"] for name, item in results.items()}
+    ).T
