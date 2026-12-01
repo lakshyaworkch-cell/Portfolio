@@ -1,557 +1,430 @@
-"""Factor-based portfolio construction using Yahoo Finance ETF proxies.
+"""
+Modern Portfolio Theory (MPT) analysis.
 
-This module provides:
-- Flexible historical lookback (1-10 years, configurable by caller)
-- Daily ETF-proxy factor returns (optionally market-neutralised)
-- OLS stock-level factor exposures with Newey-West (HAC) t-stats and diagnostics
-- Portfolio-level factor exposures and approximate factor attribution
-- Long-only factor-neutral and smart-beta optimisation
+Reads holdings from data/portfolio.csv (no hardcoded portfolio), pulls historical
+prices, and computes:
+ - annualised returns, volatility, covariance and correlation
+ - your current portfolio's risk/return/Sharpe
+ - minimum-variance and maximum-Sharpe (tangency) portfolios (long-only)
+ - the efficient frontier + Monte Carlo random portfolios
+ - suggested rebalancing vs. your current weights
 
-Important: ETF spreads are investable proxies, not pure academic factor portfolios.
+Usage:
+   python app.py
+   python app.py --years 5 --rf 0.04 --max-weight 0.30 --save
 """
 from __future__ import annotations
 
-import warnings
+import argparse
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import linprog, minimize
+from scipy.optimize import minimize
 
 TRADING_DAYS = 252
+DEFAULT_PORTFOLIO = Path(__file__).parent / "data" / "portfolio.csv"
 
-# Market is represented by SPY. Style factors are long-short ETF return spreads.
-FACTOR_TICKERS = {
-    "Market": ("SPY", None),
-    "Size": ("IWM", "SPY"),
-    "Value": ("IWD", "IWF"),
-    "Momentum": ("MTUM", "SPY"),
-    "Quality": ("QUAL", "SPY"),
-    "Low Volatility": ("USMV", "SPY"),
-}
-STYLE_FACTORS = ["Size", "Value", "Momentum", "Quality", "Low Volatility"]
-
-DEFAULT_TARGETS = {
-    "Market": 1.0,
-    "Size": 0.15,
-    "Value": 0.15,
-    "Momentum": 0.20,
-    "Quality": 0.20,
-    "Low Volatility": 0.15,
+# Dark theme palette
+BG = "#0e1117"
+PANEL = "#161b22"
+TEXT = "#e6edf3"
+MUTED = "#8b949e"
+GRID = "#30363d"
+DARK_RC = {
+"figure.facecolor": BG, "axes.facecolor": PANEL, "savefig.facecolor": BG,
+"text.color": TEXT, "axes.labelcolor": TEXT, "axes.edgecolor": GRID,
+"xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
+"axes.titlecolor": TEXT, "font.size": 11,
 }
 
 
 # --------------------------------------------------------------------------- #
 # Data
 # --------------------------------------------------------------------------- #
-def _validate_years(years) -> int:
-    # bool is a subclass of int, so reject it explicitly; accept numpy integers.
-    if isinstance(years, bool) or not isinstance(years, (int, np.integer)) or not 1 <= years <= 10:
-        raise ValueError("years must be an integer between 1 and 10.")
-    return int(years)
+def load_portfolio(path: str | Path = DEFAULT_PORTFOLIO) -> pd.DataFrame:
+"""Load holdings and compute market value, weight and gain per position."""
+df = pd.read_csv(path)
+df["ticker"] = df["ticker"].str.strip().str.upper()
+df["market_value"] = df["shares"] * df["current_price"]
+df["cost_basis"] = df["shares"] * df["purchase_price"]
+df["gain"] = df["market_value"] - df["cost_basis"]
+df["gain_pct"] = df["gain"] / df["cost_basis"]
+df["weight"] = df["market_value"] / df["market_value"].sum()
+return df.set_index("ticker")
 
 
-def _download_close(tickers: list[str], years: int) -> pd.DataFrame:
-    """Download auto-adjusted close prices with yfinance's varying column layouts."""
-    years = _validate_years(years)
+def fetch_prices(tickers, years: int = 5) -> pd.DataFrame:
+"""Download adjusted close prices. Tickers with no data are dropped from the result."""
+import yfinance as yf
 
-    import yfinance as yf
-
-    tickers = list(dict.fromkeys(str(t).upper().strip() for t in tickers))
-    raw = yf.download(
-        tickers=tickers,
-        period=f"{years}y",
-        interval="1d",
-        auto_adjust=True,
-        progress=False,
-        threads=True,
-    )
-    if raw is None or raw.empty:
-        raise ValueError("Yahoo Finance returned no price data. Try again later.")
-
-    if isinstance(raw.columns, pd.MultiIndex):
-        # Standard yfinance layout: (Price field, Ticker). Also handle reversed levels.
-        if "Close" in raw.columns.get_level_values(0):
-            prices = raw.xs("Close", axis=1, level=0)
-        elif "Close" in raw.columns.get_level_values(1):
-            prices = raw.xs("Close", axis=1, level=1)
-        else:
-            raise ValueError("Yahoo Finance response did not contain Close prices.")
-    else:
-        if "Close" not in raw.columns:
-            raise ValueError("Yahoo Finance response did not contain a Close column.")
-        prices = raw[["Close"]].rename(columns={"Close": tickers[0]})
-
-    if isinstance(prices, pd.Series):
-        prices = prices.to_frame(tickers[0])
-    prices = prices.reindex(columns=tickers)
-
-    # Fail loudly on bad/delisted tickers instead of letting a later dropna(how="any")
-    # wipe out every row and produce a confusing "no data" error.
-    missing = [t for t in tickers if prices[t].dropna().empty]
-    if missing:
-        raise ValueError("No Yahoo Finance price history for: " + ", ".join(missing))
-
-    # Cap forward-fill so a stale/delisted series doesn't produce months of fake 0% returns.
-    return prices.dropna(how="all").ffill(limit=5)
+tickers = list(tickers)
+prices = yf.download(tickers, period=f"{years}y", auto_adjust=True, progress=False)["Close"]
+if isinstance(prices, pd.Series):
+prices = prices.to_frame(tickers[0])
+return prices.dropna(axis=1, how="all")
 
 
-def fetch_asset_returns(tickers: list[str], years: int = 5) -> pd.DataFrame:
-    """Fetch portfolio-stock daily simple returns for the requested lookback."""
-    prices = _download_close(tickers, years)
-    returns = prices.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan)
-    complete = returns.dropna(how="any")
-
-    # A recently listed stock silently truncates the sample for every other stock.
-    counts = returns.notna().sum()
-    if len(complete) < 0.8 * counts.max():
-        warnings.warn(
-            f"Sample truncated to {len(complete)} days because {counts.idxmin()} only has "
-            f"{counts.min()} observations (longest series: {counts.max()}).",
-            stacklevel=2,
-        )
-    return complete
+def prices_to_returns(prices: pd.DataFrame, tickers) -> pd.DataFrame:
+"""Daily simple returns over the window where ALL given tickers have data."""
+p = prices[list(tickers)].dropna(how="all").ffill().dropna()
+return p.pct_change().dropna()
 
 
-def fetch_factor_returns(years: int = 5, neutralise_market: bool = False) -> pd.DataFrame:
-    """Download factor-proxy ETF prices and construct daily factor returns.
+def fetch_returns(tickers: list[str], years: int = 5) -> pd.DataFrame:
+"""Download adjusted close prices and return daily simple returns."""
+return prices_to_returns(fetch_prices(tickers, years), tickers)
 
-    Factor definitions:
-      Market         = SPY return
-      Size           = IWM return - SPY return
-      Value          = IWD return - IWF return
-      Momentum       = MTUM return - SPY return
-      Quality        = QUAL return - SPY return
-      Low Volatility = USMV return - SPY return
 
-    These spreads are NOT market-neutral (e.g. USMV has a beta of ~0.7-0.8 to SPY, so
-    USMV - SPY carries a large negative market beta). With ``neutralise_market=True`` each
-    style spread is beta-hedged against SPY (spread - beta * SPY, beta estimated in-sample),
-    which makes the style betas cleaner to interpret and less collinear with Market.
-    """
-    tickers = sorted({ticker for pair in FACTOR_TICKERS.values() for ticker in pair if ticker})
-    prices = _download_close(tickers, years)
-    etf_returns = prices.pct_change(fill_method=None)
-
-    factors = pd.DataFrame(index=etf_returns.index)
-    for factor, (long_ticker, short_ticker) in FACTOR_TICKERS.items():
-        if long_ticker not in etf_returns.columns:
-            raise ValueError(f"Missing Yahoo Finance price history for {long_ticker}.")
-        if short_ticker is None:
-            factors[factor] = etf_returns[long_ticker]
-        else:
-            if short_ticker not in etf_returns.columns:
-                raise ValueError(f"Missing Yahoo Finance price history for {short_ticker}.")
-            factors[factor] = etf_returns[long_ticker] - etf_returns[short_ticker]
-
-    factors = factors.replace([np.inf, -np.inf], np.nan).dropna(how="any")
-    if factors.empty:
-        raise ValueError("No overlapping observations were available for all factor ETFs.")
-
-    if neutralise_market:
-        mkt = factors["Market"]
-        for name in STYLE_FACTORS:
-            hedge = factors[name].cov(mkt) / mkt.var()
-            factors[name] = factors[name] - hedge * mkt
-    return factors
+def holdings_from_shares(shares: pd.Series, price: pd.Series, company: pd.Series,
+purchase: pd.Series) -> pd.DataFrame:
+"""Holdings table from share counts: value = shares x latest price, weight = share of the total."""
+df = pd.DataFrame({"company": company, "shares": shares, "purchase_price": purchase,
+"current_price": price})
+df["market_value"] = df["shares"] * df["current_price"]
+df["cost_basis"] = df["shares"] * df["purchase_price"]
+df["gain"] = df["market_value"] - df["cost_basis"]
+df["gain_pct"] = (df["gain"] / df["cost_basis"]).fillna(0.0)
+df["weight"] = df["market_value"] / df["market_value"].sum()
+df.index.name = "ticker"
+return df[["company", "shares", "purchase_price", "current_price", "market_value",
+"cost_basis", "gain", "gain_pct", "weight"]]
 
 
 # --------------------------------------------------------------------------- #
-# Exposure estimation
+# Core MPT maths
 # --------------------------------------------------------------------------- #
-def _newey_west_cov(X: np.ndarray, resid: np.ndarray, lags: int) -> np.ndarray:
-    """Newey-West HAC covariance of OLS coefficients (Bartlett kernel)."""
-    n, k = X.shape
-    xe = X * resid[:, None]
-    S = xe.T @ xe
-    for lag in range(1, lags + 1):
-        weight = 1.0 - lag / (lags + 1.0)
-        gamma = xe[lag:].T @ xe[:-lag]
-        S += weight * (gamma + gamma.T)
-    bread = np.linalg.pinv(X.T @ X)
-    return (n / max(n - k, 1)) * bread @ S @ bread
+def annual_stats(returns: pd.DataFrame) -> tuple[pd.Series, pd.DataFrame]:
+mu = returns.mean() * TRADING_DAYS
+cov = returns.cov() * TRADING_DAYS
+return mu, cov
 
 
-def estimate_factor_exposures(
-    asset_returns: pd.DataFrame,
-    factor_returns: pd.DataFrame,
-    min_observations: int = 60,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Estimate daily OLS factor betas for each stock.
-
-    Returns (betas, diagnostics). Regression includes an intercept. Diagnostics include
-    Newey-West (HAC) t-statistics for the alpha and each factor beta.
-    """
-    common = asset_returns.index.intersection(factor_returns.index)
-    if len(common) == 0:
-        raise ValueError("No overlapping dates between stock returns and factor returns.")
-
-    ydf = asset_returns.loc[common].sort_index()
-    xdf = factor_returns.loc[common].sort_index()
-    factor_names = list(xdf.columns)
-
-    # Highly collinear factors make individual betas unstable.
-    std = (xdf - xdf.mean()) / xdf.std(ddof=0).replace(0, np.nan)
-    if std.notna().all().all():
-        cond = float(np.linalg.cond(std.to_numpy(dtype=float)))
-        if cond > 30:
-            warnings.warn(
-                f"Factor returns are highly collinear (condition number {cond:.0f}); "
-                "individual betas may be unstable. Consider neutralise_market=True.",
-                stacklevel=2,
-            )
-
-    X = np.column_stack([np.ones(len(xdf)), xdf.to_numpy(dtype=float)])
-    k = X.shape[1]
-    required = max(min_observations, k * 5)
-
-    rows: dict[str, np.ndarray] = {}
-    diagnostics: dict[str, dict] = {}
-
-    for ticker in ydf.columns:
-        y = ydf[ticker].to_numpy(dtype=float)
-        valid = np.isfinite(y) & np.isfinite(X).all(axis=1)
-        n_obs = int(valid.sum())
-        if n_obs < required:
-            raise ValueError(
-                f"Only {n_obs} overlapping observations for {ticker}; "
-                f"at least {required} are required. Try a longer lookback."
-            )
-
-        Xv, yv = X[valid], y[valid]
-        coef, _, rank, _ = np.linalg.lstsq(Xv, yv, rcond=None)
-        if rank < k:
-            raise ValueError(
-                f"Factor matrix is rank-deficient for {ticker} (rank {rank} < {k}); "
-                "two or more factors are perfectly collinear."
-            )
-
-        resid = yv - Xv @ coef
-        total_ss = np.sum((yv - yv.mean()) ** 2)
-        r2 = 1.0 - np.sum(resid ** 2) / total_ss if total_ss > 0 else np.nan
-        adj_r2 = 1.0 - (1.0 - r2) * (n_obs - 1) / (n_obs - k) if np.isfinite(r2) else np.nan
-
-        lags = int(np.floor(4 * (n_obs / 100.0) ** (2.0 / 9.0)))
-        se = np.sqrt(np.clip(np.diag(_newey_west_cov(Xv, resid, lags)), 0.0, None))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            tstats = np.where(se > 0, coef / se, np.nan)
-
-        rows[ticker] = coef[1:]
-        record = {
-            "Alpha (daily)": float(coef[0]),
-            "Alpha (annualised, approx.)": float(coef[0] * TRADING_DAYS),
-            "Alpha t-stat (HAC)": float(tstats[0]),
-            "R-squared": float(r2),
-            "Adj. R-squared": float(adj_r2),
-            "Residual vol (annualised)": float(resid.std(ddof=k) * np.sqrt(TRADING_DAYS)),
-            "Observations": n_obs,
-            "Regression rank": int(rank),
-        }
-        for name, t in zip(factor_names, tstats[1:]):
-            record[f"t({name})"] = float(t)
-        diagnostics[ticker] = record
-
-    betas = pd.DataFrame.from_dict(rows, orient="index", columns=factor_names)
-    return betas, pd.DataFrame.from_dict(diagnostics, orient="index")
+def portfolio_perf(w: np.ndarray, mu: pd.Series, cov: pd.DataFrame, rf: float):
+ret = float(w @ mu.values)
+vol = float(np.sqrt(w @ cov.values @ w))
+sharpe = (ret - rf) / vol if vol > 0 else np.nan
+return ret, vol, sharpe
 
 
-def portfolio_factor_exposure(weights: pd.Series, betas: pd.DataFrame) -> pd.Series:
-    """Calculate portfolio factor beta as the weighted sum of constituent betas."""
-    aligned = weights.reindex(betas.index).fillna(0.0)
-    return betas.mul(aligned, axis=0).sum(axis=0)
+def _optimise(objective, n, bounds, constraints, w0=None):
+w0 = np.repeat(1 / n, n) if w0 is None else w0
+res = minimize(
+objective, w0, method="SLSQP", bounds=bounds, constraints=constraints,
+options={"maxiter": 1000, "ftol": 1e-12},
+)
+if not res.success:
+raise RuntimeError(f"Optimisation failed: {res.message}")
+return res.x
 
 
-def factor_attribution(
-    weights: pd.Series,
-    betas: pd.DataFrame,
-    factor_returns: pd.DataFrame,
-    diagnostics: pd.DataFrame | None = None,
-) -> pd.DataFrame:
-    """Approximate annual factor-return contribution (exposure x factor premium).
+def min_variance(mu, cov, max_weight=1.0):
+n = len(mu)
+return _optimise(
+lambda w: w @ cov.values @ w, n, [(0, max_weight)] * n,
+[{"type": "eq", "fun": lambda w: w.sum() - 1}],
+)
 
-    Premiums are sample means, which are very noisy over short windows: treat the output
-    as descriptive, not predictive. If ``diagnostics`` is supplied, the weighted stock
-    alphas are added as a separate, unexplained row.
-    """
-    exposure = portfolio_factor_exposure(weights, betas)
-    annual_factor_premium = factor_returns[betas.columns].mean() * TRADING_DAYS
-    result = pd.DataFrame({
-        "Exposure": exposure,
-        "Annual factor return": annual_factor_premium,
-        "Estimated contribution": exposure * annual_factor_premium,
-    })
-    factor_total = result["Estimated contribution"].sum()
-    result.loc["Total factor contribution"] = [np.nan, np.nan, factor_total]
 
-    if diagnostics is not None and "Alpha (annualised, approx.)" in diagnostics:
-        w = weights.reindex(diagnostics.index).fillna(0.0)
-        alpha = float((w * diagnostics["Alpha (annualised, approx.)"]).sum())
-        result.loc["Weighted alpha (unexplained)"] = [np.nan, np.nan, alpha]
-        result.loc["Total (factors + alpha)"] = [np.nan, np.nan, factor_total + alpha]
-    return result
+def max_sharpe(mu, cov, rf, max_weight=1.0):
+n = len(mu)
+return _optimise(
+lambda w: -portfolio_perf(w, mu, cov, rf)[2], n, [(0, max_weight)] * n,
+[{"type": "eq", "fun": lambda w: w.sum() - 1}],
+)
+
+
+def efficient_frontier(mu, cov, max_weight=1.0, points=40) -> pd.DataFrame:
+n = len(mu)
+w_min = min_variance(mu, cov, max_weight)
+lo = float(w_min @ mu.values)
+hi = float(mu.max()) if max_weight >= 1 else lo + (mu.max() - lo) * 0.9
+rows = []
+for target in np.linspace(lo, hi, points):
+cons = [
+{"type": "eq", "fun": lambda w: w.sum() - 1},
+{"type": "eq", "fun": lambda w, t=target: w @ mu.values - t},
+]
+try:
+w = _optimise(lambda w: w @ cov.values @ w, n, [(0, max_weight)] * n, cons, w_min)
+except RuntimeError:
+continue
+rows.append({"return": target, "volatility": float(np.sqrt(w @ cov.values @ w))})
+return pd.DataFrame(rows)
+
+
+def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42) -> pd.DataFrame:
+rng = np.random.default_rng(seed)
+w = rng.dirichlet(np.ones(len(mu)), n_sims)
+ret = w @ mu.values
+vol = np.sqrt(np.einsum("ij,jk,ik->i", w, cov.values, w))
+return pd.DataFrame({"return": ret, "volatility": vol, "sharpe": (ret - rf) / vol})
 
 
 # --------------------------------------------------------------------------- #
-# Optimisation
+# Orchestration
 # --------------------------------------------------------------------------- #
-def _minimum_band_widening(A_ub, b_ub, n, max_weight) -> float | None:
-    """Smallest uniform widening t of every exposure band that makes the problem feasible."""
-    c = np.zeros(n + 1)
-    c[-1] = 1.0
-    A = np.hstack([A_ub, -np.ones((A_ub.shape[0], 1))])
-    res = linprog(
-        c=c,
-        A_ub=A,
-        b_ub=b_ub,
-        A_eq=np.hstack([np.ones((1, n)), np.zeros((1, 1))]),
-        b_eq=np.array([1.0]),
-        bounds=[(0.0, max_weight)] * n + [(0.0, None)],
-        method="highs",
-    )
-    return float(res.x[-1]) if res.success else None
+def var_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 0.95,
+horizon: int = 1) -> dict:
+"""Parametric (variance-covariance, zero-mean) VaR and its decomposition.
+
+   values = dollar value of each position. With x = dollar positions and S = daily covariance:
+     Portfolio VaR   = z * sqrt(x'Sx)                 (z includes sqrt(horizon))
+     Marginal VaR_i  = z * (Sx)_i / sqrt(x'Sx)        ($ of VaR per extra $1 in stock i)
+     Component VaR_i = x_i * Marginal VaR_i           (sums exactly to Portfolio VaR)
+     Incremental VaR_i = VaR(all) - VaR(all except i) (exact effect of the whole position)
+   """
+from scipy.stats import norm
+
+tickers = list(values.index)
+x = values.values.astype(float)
+cov = returns[tickers].cov().values  # daily
+z = float(norm.ppf(confidence) * np.sqrt(horizon))
+
+def var_of(vec, sub_cov):
+return z * float(np.sqrt(max(vec @ sub_cov @ vec, 0.0)))
+
+port_var = var_of(x, cov)
+risk = port_var / z if z else 0.0  # sqrt(x'Sx)
+marginal = z * (cov @ x) / risk if risk > 0 else np.zeros(len(x))
+component = x * marginal
+standalone = z * np.sqrt(np.diag(cov)) * x
+incremental = np.array([
+port_var - (var_of(x[np.arange(len(x)) != i], cov[np.ix_(np.arange(len(x)) != i, np.arange(len(x)) != i)])
+if len(x) > 1 else 0.0)
+for i in range(len(x))
+])
+table = pd.DataFrame({
+"Value ($)": x,
+"Weight": x / x.sum(),
+"Marginal VaR (per $1,000)": marginal * 1000,
+"Component VaR ($)": component,
+"% of VaR": component / port_var if port_var > 0 else 0.0,
+"Incremental VaR ($)": incremental,
+"Standalone VaR ($)": standalone,
+}, index=tickers)
+return {
+"table": table,
+"portfolio_var": port_var,
+"standalone_sum": float(standalone.sum()),
+"diversification_benefit": float(standalone.sum() - port_var),
+"z": z,
+}
 
 
-def construct_factor_portfolio(
-    asset_returns: pd.DataFrame,
-    factor_returns: pd.DataFrame,
-    betas: pd.DataFrame,
-    mode: str = "neutral",
-    max_weight: float = 0.30,
-    risk_free_rate: float = 0.04,
-    target_exposures: dict[str, float] | None = None,
-    tolerance: float = 0.15,
-    objective: str = "Minimum volatility",
-    cov_shrinkage: float = 0.0,
-    mu_shrinkage: float = 0.0,
-) -> tuple[pd.Series, pd.Series, dict]:
-    """Optimise long-only weights subject to factor-exposure bands.
+def run_analysis(
+portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None,
+holdings=None, label="Current",
+) -> dict:
+if holdings is None:
+holdings = load_portfolio(portfolio_path)
+tickers = holdings.index.tolist()
+if returns is None:
+returns = fetch_returns(tickers, years)
+mu, cov = annual_stats(returns[tickers])
 
-    Steps: (1) an LP checks feasibility and, if infeasible, reports how much wider the
-    bands must be; (2) SLSQP (with analytic gradients) minimises variance from the LP
-    solution; (3) for 'Maximum Sharpe', SLSQP is re-run from the min-variance solution.
+w_cur = holdings["weight"].reindex(tickers).values
+w_min = min_variance(mu, cov, max_weight)
+w_sharpe = max_sharpe(mu, cov, rf, max_weight)
 
-    ``cov_shrinkage`` (0-1) shrinks the covariance toward a scaled identity, and
-    ``mu_shrinkage`` (0-1) shrinks expected returns toward their cross-sectional mean.
-    Both default to 0 (historical sample estimates). Historical means are very noisy, so
-    a non-zero ``mu_shrinkage`` is advisable for the Maximum Sharpe objective.
-    """
-    if mode not in {"neutral", "smart_beta"}:
-        raise ValueError("mode must be 'neutral' or 'smart_beta'.")
-    if objective not in {"Minimum volatility", "Maximum Sharpe"}:
-        raise ValueError("objective must be 'Minimum volatility' or 'Maximum Sharpe'.")
-    if not np.isfinite(max_weight) or not 0 < max_weight <= 1:
-        raise ValueError("max_weight must be greater than 0 and no more than 1.")
-    if not np.isfinite(risk_free_rate):
-        raise ValueError("risk_free_rate must be a finite annual rate.")
-    if not np.isfinite(tolerance) or tolerance < 0:
-        raise ValueError("tolerance must be a finite, non-negative number.")
-    for name, val in (("cov_shrinkage", cov_shrinkage), ("mu_shrinkage", mu_shrinkage)):
-        if not np.isfinite(val) or not 0 <= val <= 1:
-            raise ValueError(f"{name} must be between 0 and 1.")
-    if not isinstance(asset_returns, pd.DataFrame) or asset_returns.empty:
-        raise ValueError("asset_returns must be a non-empty DataFrame.")
-    if not isinstance(factor_returns, pd.DataFrame) or factor_returns.empty:
-        raise ValueError("factor_returns must be a non-empty DataFrame.")
-    if not isinstance(betas, pd.DataFrame) or betas.empty:
-        raise ValueError("betas must be a non-empty DataFrame.")
+summary = pd.DataFrame(
+{
+label: portfolio_perf(w_cur, mu, cov, rf),
+"Min Variance": portfolio_perf(w_min, mu, cov, rf),
+"Max Sharpe": portfolio_perf(w_sharpe, mu, cov, rf),
+},
+index=["Return", "Volatility", "Sharpe"],
+).T
 
-    tickers = list(asset_returns.columns)
-    n = len(tickers)
-    if n < 2:
-        raise ValueError("At least two assets are required.")
-    if len(set(tickers)) != n:
-        raise ValueError("asset_returns contains duplicate ticker columns.")
-    if max_weight * n < 1.0 - 1e-9:
-        raise ValueError(
-            f"The {max_weight:.1%} maximum weight is infeasible for {n} assets. "
-            f"Set max_weight to at least {1.0 / n:.1%}."
+weights = pd.DataFrame(
+{label: w_cur, "Min Variance": w_min, "Max Sharpe": w_sharpe}, index=tickers
+)
+total_value = holdings["market_value"].sum()
+weights["Rebalance to Max Sharpe ($)"] = (weights["Max Sharpe"] - weights[label]) * total_value
+
+return {
+"holdings": holdings,
+"returns": returns,
+"mu": mu,
+"cov": cov,
+"corr": returns[tickers].corr(),
+"summary": summary,
+"weights": weights,
+"frontier": efficient_frontier(mu, cov, max_weight),
+"random": random_portfolios(mu, cov, rf),
+"rf": rf,
+"label": label,
+}
+
+
+def format_summary(df: pd.DataFrame) -> pd.DataFrame:
+"""Return/Volatility as %, Sharpe as a plain ratio."""
+out = df.copy()
+out["Return"] = out["Return"].map("{:.1%}".format)
+out["Volatility"] = out["Volatility"].map("{:.1%}".format)
+out["Sharpe"] = out["Sharpe"].map("{:.2f}".format)
+return out
+
+
+def format_weights(df: pd.DataFrame) -> pd.DataFrame:
+out = df.copy()
+for c in [c for c in out.columns if not c.startswith("Rebalance")]:
+out[c] = out[c].map("{:.1%}".format)
+out["Rebalance to Max Sharpe ($)"] = out["Rebalance to Max Sharpe ($)"].map(lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}")
+return out
+
+
+def plot_results(res: dict, save: bool = False, extra: dict | None = None):
+"""Efficient frontier chart in dark mode with light, readable text."""
+import matplotlib.pyplot as plt
+
+rc = DARK_RC
+with plt.rc_context(rc):
+fig, ax = plt.subplots(figsize=(11, 7))
+
+r = res["random"]
+sc = ax.scatter(r["volatility"], r["return"], c=r["sharpe"], cmap="plasma", s=6, alpha=0.55)
+cbar = fig.colorbar(sc, ax=ax)
+cbar.set_label("Sharpe ratio", color=TEXT)
+cbar.ax.tick_params(colors=MUTED)
+cbar.outline.set_edgecolor(GRID)
+
+f = res["frontier"]
+ax.plot(f["volatility"], f["return"], color="#ff6b6b", lw=2.5, label="Efficient frontier")
+
+s = res["summary"]
+styles = [
+(res.get("label", "Current"), "o", "#ffffff", 100),
+("Min Variance", "D", "#4cc9f0", 100),
+("Max Sharpe", "*", "#ffd60a", 300),
+]
+for name, marker, colour, size in styles:
+ax.scatter(s.loc[name, "Volatility"], s.loc[name, "Return"], marker=marker,
+c=colour, s=size, edgecolors=BG, linewidths=1.2, label=name, zorder=5)
+
+for name, (x, y) in (extra or {}).items():
+ax.scatter(x, y, marker="^", c="#ff9f1c", s=130, edgecolors=BG,
+linewidths=1.2, label=name, zorder=5)
+
+for t in res["mu"].index:
+vol = np.sqrt(res["cov"].loc[t, t])
+ax.scatter(vol, res["mu"][t], marker="x", c=MUTED, s=35)
+ax.annotate(t, (vol, res["mu"][t]), fontsize=9, color=TEXT,
+xytext=(5, 5), textcoords="offset points")
+
+from matplotlib.ticker import PercentFormatter
+ax.xaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+ax.set_xlabel("Annualised volatility (%)")
+ax.set_ylabel("Annualised return (%)")
+ax.set_title("Modern Portfolio Theory: Efficient Frontier", fontsize=14, pad=12)
+ax.grid(alpha=0.5)
+leg = ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT, loc="best")
+leg.get_frame().set_alpha(0.95)
+fig.tight_layout()
+
+if save:
+Path("outputs").mkdir(exist_ok=True)
+fig.savefig("outputs/efficient_frontier.png", dpi=150)
+return fig
+
+
+def plot_var_contribution(table: pd.DataFrame):
+"""Share of portfolio value vs share of portfolio VaR for each stock (dark mode)."""
+import matplotlib.pyplot as plt
+from matplotlib.ticker import PercentFormatter
+
+with plt.rc_context(DARK_RC):
+fig, ax = plt.subplots(figsize=(10, 4.8))
+x, wd = np.arange(len(table)), 0.4
+ax.bar(x - wd / 2, table["Weight"] * 100, wd, color="#4cc9f0", label="Share of portfolio value")
+ax.bar(x + wd / 2, table["% of VaR"] * 100, wd, color="#ff6b6b", label="Share of portfolio VaR")
+ax.set_xticks(x)
+ax.set_xticklabels(table.index)
+ax.yaxis.set_major_formatter(PercentFormatter(100, decimals=0))
+ax.set_ylabel("Share of total (%)")
+ax.set_title("Where the risk comes from: value vs VaR contribution", fontsize=13, pad=10)
+ax.grid(axis="y", alpha=0.5)
+leg = ax.legend(facecolor=PANEL, edgecolor=GRID, labelcolor=TEXT)
+leg.get_frame().set_alpha(0.95)
+fig.tight_layout()
+return fig
+
+
+def main():
+p = argparse.ArgumentParser(description="MPT portfolio analysis")
+p.add_argument("--portfolio", default=str(DEFAULT_PORTFOLIO))
+p.add_argument("--years", type=int, default=5)
+p.add_argument("--rf", type=float, default=0.04, help="annual risk-free rate")
+p.add_argument("--max-weight", type=float, default=1.0, help="cap per stock, e.g. 0.30")
+p.add_argument("--save", action="store_true", help="save chart + CSVs to outputs/")
+a = p.parse_args()
+
+res = run_analysis(a.portfolio, a.years, a.rf, a.max_weight)
+print("\n=== Portfolio comparison ===\n", format_summary(res["summary"]))
+print("\n=== Weights ===\n", format_weights(res["weights"]))
+print("\n=== Correlation ===\n", res["corr"].round(2))
+
+if a.save:
+Path("outputs").mkdir(exist_ok=True)
+res["summary"].to_csv("outputs/summary.csv")
+res["weights"].to_csv("outputs/weights.csv")
+import matplotlib.pyplot as plt
+plot_results(res, save=a.save)
+plt.show()
+
+
+# --------------------------------------------------------------------------- #
+# Streamlit page (used automatically when run with `streamlit run app.py`)
+# --------------------------------------------------------------------------- #
+def run_streamlit():
+import re
+import streamlit as st
+    from factor_based import (fetch_factor_returns, estimate_factor_exposures,
+    from factor_based import (fetch_asset_returns, fetch_factor_returns, estimate_factor_exposures,
+portfolio_factor_exposure, factor_attribution,
+construct_factor_portfolio, STYLE_FACTORS)
+
+@@ -671,16 +671,38 @@
+st.subheader("Factor exposures and factor-based construction")
+st.caption("Factor proxies are ETF-based spreads, not pure academic factor portfolios. "
+"Exposures are OLS sensitivities estimated from daily returns.")
+
+        # Independent lookback: factor regression history is not restricted by the MPT lookback.
+        factor_years = st.slider(
+            "Factor regression lookback (years)",
+            min_value=1, max_value=10, value=5, step=1,
+            help="This independently controls the stock and factor ETF history used for OLS exposures.",
+            key="factor_lookback_years",
+        )
+try:
+            with st.spinner("Downloading factor-proxy history and estimating exposures..."):
+                factor_returns = fetch_factor_returns(years)
+                factor_returns = factor_returns.loc[factor_returns.index.intersection(returns.index)]
+                betas, factor_diagnostics = estimate_factor_exposures(returns[active], factor_returns)
+            with st.spinner("Downloading stock and factor ETF history and estimating exposures..."):
+                factor_asset_returns = fetch_asset_returns(active, factor_years)
+                factor_returns = fetch_factor_returns(factor_years)
+                common_factor_dates = factor_asset_returns.index.intersection(factor_returns.index)
+                factor_asset_returns = factor_asset_returns.loc[common_factor_dates]
+                factor_returns = factor_returns.loc[common_factor_dates]
+                if len(common_factor_dates) == 0:
+                    raise ValueError("No overlapping stock and factor ETF dates were found.")
+                betas, factor_diagnostics = estimate_factor_exposures(
+                    factor_asset_returns, factor_returns
+                )
+except Exception as e:
+st.error("Factor data or exposure estimation failed.")
+st.exception(e)
+st.stop()
+
+        st.caption(
+            f"Regression sample: {factor_asset_returns.index.min():%d %b %Y} to "
+            f"{factor_asset_returns.index.max():%d %b %Y} | "
+            f"{len(factor_asset_returns):,} daily observations | "
+            f"Requested lookback: {factor_years} year(s)."
         )
 
-    # Use only dates available in both datasets and remove invalid observations.
-    common = asset_returns.index.intersection(factor_returns.index)
-    if len(common) == 0:
-        raise ValueError("No overlapping dates between asset returns and factor returns.")
-    aligned_returns = asset_returns.loc[common, tickers].apply(pd.to_numeric, errors="coerce")
-    aligned_returns = aligned_returns.replace([np.inf, -np.inf], np.nan).dropna(how="any")
-    if len(aligned_returns) < 60:
-        raise ValueError(
-            f"Only {len(aligned_returns)} valid overlapping daily observations remain; "
-            "at least 60 are required. Increase the lookback period or check missing price data."
-        )
-
-    mu = aligned_returns.mean().to_numpy(dtype=float) * TRADING_DAYS
-    cov = aligned_returns.cov().to_numpy(dtype=float) * TRADING_DAYS
-    if not np.isfinite(mu).all() or not np.isfinite(cov).all():
-        raise ValueError("Return or covariance estimates contain non-finite values.")
-
-    cov = (cov + cov.T) / 2.0
-    scale = max(float(np.trace(cov) / n), 1e-8)
-    if cov_shrinkage > 0:
-        cov = (1.0 - cov_shrinkage) * cov + cov_shrinkage * scale * np.eye(n)
-    if mu_shrinkage > 0:
-        mu = (1.0 - mu_shrinkage) * mu + mu_shrinkage * mu.mean()
-
-    # Scale-aware ridge only if the matrix is (near-)singular, e.g. more assets than days.
-    eig_min = float(np.linalg.eigvalsh(cov).min())
-    if eig_min <= 1e-10:
-        cov += np.eye(n) * (abs(eig_min) + scale * 1e-8 + 1e-10)
-
-    betas_aligned = betas.reindex(index=tickers).apply(pd.to_numeric, errors="coerce")
-    if betas_aligned.shape[1] == 0:
-        raise ValueError("No factor columns were found in the beta estimates.")
-    if betas_aligned.isna().any().any():
-        missing = betas_aligned.index[betas_aligned.isna().any(axis=1)].tolist()
-        raise ValueError(
-            "Factor beta estimates are missing or non-numeric for: " + ", ".join(missing)
-        )
-
-    factor_names = list(betas_aligned.columns)
-    B = betas_aligned.to_numpy(dtype=float)
-    if not np.isfinite(B).all():
-        raise ValueError("Factor beta estimates contain non-finite values.")
-
-    if mode == "neutral":
-        targets = {name: 0.0 for name in STYLE_FACTORS}
-        targets["Market"] = 1.0
-        if target_exposures:
-            warnings.warn("target_exposures is ignored in 'neutral' mode.", stacklevel=2)
-    else:
-        targets = DEFAULT_TARGETS.copy()
-        if target_exposures:
-            unknown = set(target_exposures) - set(factor_names)
-            if unknown:
-                raise ValueError("Unknown target factor(s): " + ", ".join(sorted(unknown)))
-            targets.update(target_exposures)
-
-    target_vec = np.array([targets.get(name, 0.0) for name in factor_names], dtype=float)
-    if not np.isfinite(target_vec).all():
-        raise ValueError("Target factor exposures must all be finite numbers.")
-
-    # The market band is never tighter than +/-0.10, even if `tolerance` is smaller,
-    # because a near-exact market beta is rarely attainable with a small stock universe.
-    tolerance_vec = np.full(len(factor_names), float(tolerance), dtype=float)
-    if "Market" in factor_names:
-        tolerance_vec[factor_names.index("Market")] = max(float(tolerance), 0.10)
-
-    exposure_matrix = B.T  # (factors x assets)
-    lower = target_vec - tolerance_vec
-    upper = target_vec + tolerance_vec
-    A_ub = np.vstack([exposure_matrix, -exposure_matrix])
-    b_ub = np.concatenate([upper, -lower])
-    bounds = [(0.0, max_weight)] * n
-    A_eq, b_eq = np.ones((1, n)), np.array([1.0])
-
-    feasible = linprog(
-        c=np.zeros(n), A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq,
-        bounds=bounds, method="highs",
-    )
-    if not feasible.success:
-        widen = _minimum_band_widening(A_ub, b_ub, n, max_weight)
-        hint = (
-            f" Widening every band by about {widen:.3f} (i.e. tolerance of roughly "
-            f"{tolerance + widen:.3f}) would make it feasible."
-            if widen is not None else ""
-        )
-        raise ValueError(
-            "No portfolio can satisfy the selected factor exposure bands and stock-weight "
-            f"limits ({feasible.message}).{hint} Otherwise raise max_weight or use a "
-            "broader/more diversified stock universe."
-        )
-
-    if objective == "Maximum Sharpe":
-        # Maximising a Sharpe ratio whose numerator is negative rewards *more* volatility,
-        # so refuse when no feasible portfolio beats the risk-free rate.
-        best = linprog(
-            c=-mu, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs"
-        )
-        if best.success and -best.fun <= risk_free_rate:
-            raise ValueError(
-                f"No feasible portfolio has expected return above the risk-free rate "
-                f"({-best.fun:.2%} <= {risk_free_rate:.2%}); Maximum Sharpe is not meaningful. "
-                "Use 'Minimum volatility', or set mu_shrinkage > 0."
-            )
-
-    def variance(w: np.ndarray) -> float:
-        return float(w @ cov @ w)
-
-    def variance_grad(w: np.ndarray) -> np.ndarray:
-        return 2.0 * (cov @ w)
-
-    def negative_sharpe(w: np.ndarray) -> float:
-        vol = np.sqrt(max(variance(w), 1e-16))
-        return -float((w @ mu - risk_free_rate) / vol)
-
-    def negative_sharpe_grad(w: np.ndarray) -> np.ndarray:
-        vol = np.sqrt(max(variance(w), 1e-16))
-        excess = float(w @ mu - risk_free_rate)
-        return -(mu / vol - excess * (cov @ w) / vol ** 3)
-
-    constraints = [
-        {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(n)},
-        {"type": "ineq", "fun": lambda w: upper - exposure_matrix @ w,
-         "jac": lambda w: -exposure_matrix},
-        {"type": "ineq", "fun": lambda w: exposure_matrix @ w - lower,
-         "jac": lambda w: exposure_matrix},
-    ]
-
-    def is_valid(w: np.ndarray) -> bool:
-        w = np.asarray(w, dtype=float)
-        if not np.isfinite(w).all():
-            return False
-        exp = exposure_matrix @ w
-        return not (
-            abs(float(w.sum()) - 1.0) > 1e-6
-            or np.any(w < -1e-7)
-            or np.any(w > max_weight + 1e-7)
-            or np.any(exp < lower - 1e-5)
-            or np.any(exp > upper + 1e-5)
-        )
-
-    def solve(fun, jac, x0):
-        return minimize(
-            fun, x0, jac=jac, method="SLSQP", bounds=bounds, constraints=constraints,
-            options={"maxiter": 3000, "ftol": 1e-10, "disp": False},
-        )
-
-    result = solve(variance, variance_grad, feasible.x)
-    if objective == "Maximum Sharpe":
-        start = result.x if is_valid(result.x) else feasible.x
-        result = solve(negative_sharpe, negative_sharpe_grad, start)
-
-    # SLSQP sometimes reports failure (e.g. "positive directional derivative") while
-    # sitting on a perfectly good point. Judge the answer by the constraints, not the flag.
-    if not is_valid(result.x):
-        raise RuntimeError(
-            "Factor-constrained optimisation failed after a feasible starting point was found: "
-            f"{result.message}. Try a wider exposure tolerance or a different objective."
-        )
-    if not result.success:
-        warnings.warn(
-            f"Optimiser reported '{result.message}' but returned a constraint-satisfying "
-            "solution; it may not be exactly optimal.",
-            stacklevel=2,
-        )
-
-    # No rounding/renormalisation of the raw solution (it could break the exposure bands).
-    solution = np.asarray(result.x, dtype=float)
-    weights = pd.Series(solution, index=tickers, name="Factor portfolio weight")
-    weights[weights.abs() < 1e-10] = 0.0
-    exposures = portfolio_factor_exposure(weights, betas_aligned)
-    portfolio_return = float(solution @ mu)
-    portfolio_volatility = float(np.sqrt(max(variance(solution), 0.0)))
-    stats = {
-        "Expected return": portfolio_return,
-        "Volatility": portfolio_volatility,
-        "Sharpe": (portfolio_return - risk_free_rate) / max(portfolio_volatility, 1e-12),
-        "Mode": mode,
-        "Objective": objective,
-        "Targets": targets,
-        "Tolerance": tolerance,
-        "Optimiser message": str(result.message),
-        "Solver converged": bool(result.success),
-        "Observations": int(len(aligned_returns)),
-        "Maximum weight": float(max_weight),
-        "Covariance shrinkage": cov_shrinkage,
-        "Return shrinkage": mu_shrinkage,
-        "Factor constraints satisfied": True,
-    }
-    return weights, exposures, stats
+current_factor_weights = pd.Series(weights, index=weights.index)
+current_exposure = portfolio_factor_exposure(current_factor_weights, betas)
+fc1, fc2 = st.columns(2)
