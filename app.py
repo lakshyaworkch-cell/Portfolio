@@ -714,8 +714,53 @@ def run_streamlit():
             st.dataframe(current_exposure.rename("Current exposure").to_frame().style.format("{:.2f}"),
                          width="stretch")
         st.markdown("**Regression diagnostics**")
-        st.dataframe(factor_diagnostics.style.format({"Alpha (daily)": "{:.4%}", "R-squared": "{:.3f}"}),
-                     width="stretch")
+        st.dataframe(
+            factor_diagnostics[[
+                "Alpha (daily)", "Alpha (annualised, approx.)",
+                "Alpha p-value", "R-squared", "Adjusted R-squared",
+                "Observations", "HAC max lags",
+            ]].style.format({
+                "Alpha (daily)": "{:.4%}",
+                "Alpha (annualised, approx.)": "{:.2%}",
+                "Alpha p-value": "{:.4g}",
+                "R-squared": "{:.3f}",
+                "Adjusted R-squared": "{:.3f}",
+            }),
+            width="stretch",
+        )
+
+        st.markdown("**Factor statistical significance — HAC/Newey-West**")
+        significance_rows = []
+        for ticker in betas.index:
+            for factor in betas.columns:
+                p_value = float(factor_diagnostics.loc[ticker, f"{factor} p-value"])
+                significance_rows.append({
+                    "Stock": ticker,
+                    "Factor": factor,
+                    "Beta": float(betas.loc[ticker, factor]),
+                    "Robust SE": float(factor_diagnostics.loc[ticker, f"{factor} HAC SE"]),
+                    "t-stat": float(factor_diagnostics.loc[ticker, f"{factor} t-stat"]),
+                    "p-value": p_value,
+                    "95% CI lower": float(factor_diagnostics.loc[ticker, f"{factor} 95% CI lower"]),
+                    "95% CI upper": float(factor_diagnostics.loc[ticker, f"{factor} 95% CI upper"]),
+                    "Significant at 5%": p_value < 0.05,
+                })
+        significance_df = pd.DataFrame(significance_rows)
+        st.dataframe(
+            significance_df.style.format({
+                "Beta": "{:.3f}", "Robust SE": "{:.3f}",
+                "t-stat": "{:.2f}", "p-value": "{:.4g}",
+                "95% CI lower": "{:.3f}", "95% CI upper": "{:.3f}",
+            }),
+            width="stretch",
+        )
+        st.caption(
+            "Each p-value tests whether that factor beta differs from zero. "
+            "HAC/Newey-West standard errors account for heteroskedasticity and "
+            "autocorrelation. p < 0.05 is marked statistically significant; "
+            "this is evidence about the historical regression, not a guarantee "
+            "of future factor exposure."
+        )
 
         st.divider()
         st.markdown("**Construct a factor-aware portfolio**")
