@@ -562,7 +562,7 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    tab_mpt, tab_var, tab_factor = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction"])
+    tab_mpt, tab_var, tab_factor, tab_egarch = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction", "EGARCH volatility"])
 
     with tab_mpt:
         st.subheader("Original vs your portfolio")
@@ -773,6 +773,174 @@ def run_streamlit():
             st.markdown("**Approximate historical factor contribution**")
             st.dataframe(attribution.style.format({"Exposure": "{:.3f}", "Annual factor return": "{:.2%}", "Estimated contribution": "{:.2%}"}), width="stretch")
             st.caption("This is a linear beta × average factor-return approximation, not an exact realised portfolio return decomposition or forecast. The optimiser's return estimate is historical arithmetic mean annualised; it is not a prediction.")
+
+
+    # ---- EGARCH volatility modelling ----
+    with tab_egarch:
+        st.subheader("EGARCH(1,1,1): conditional volatility and asymmetric shocks")
+        st.caption(
+            "EGARCH models the log of conditional variance. It can capture volatility "
+            "clustering and an asymmetric response to positive and negative shocks. "
+            "Returns are estimated in percentage points internally."
+        )
+
+        from egarch_model import fit_egarch, portfolio_return_series, egarch_results_table
+
+        eg1, eg2, eg3 = st.columns([1.2, 1.2, 1.5])
+        egarch_distribution_label = eg1.selectbox(
+            "Error distribution", ["Student-t", "Normal"], index=0, key="egarch_dist"
+        )
+        egarch_distribution = "t" if egarch_distribution_label == "Student-t" else "normal"
+        egarch_horizon = eg2.selectbox(
+            "Forecast horizon (trading days)", [1, 5, 10, 20], index=1, key="egarch_horizon"
+        )
+        egarch_simulations = int(eg3.selectbox(
+            "Forecast simulations", [500, 1000, 2000], index=1, key="egarch_sims"
+        ))
+
+        st.markdown("**Model specification**")
+        st.latex(
+            r"\log(\sigma_t^2)=\omega+\alpha_1"
+            r"\left(\frac{|\epsilon_{t-1}|}{\sigma_{t-1}}"
+            r"-\sqrt{\frac{2}{\pi}}\right)"
+            r"+\gamma_1\frac{\epsilon_{t-1}}{\sigma_{t-1}}"
+            r"+\beta_1\log(\sigma_{t-1}^2)"
+        )
+        st.caption(
+            "A negative gamma estimate indicates that negative shocks increase "
+            "conditional volatility more than equally sized positive shocks, under "
+            "this parameterisation."
+        )
+
+        egarch_source = st.radio(
+            "Assets to estimate",
+            ["Each stock + current portfolio", "Current portfolio only"],
+            horizontal=True,
+            key="egarch_scope",
+        )
+
+        egarch_series = {}
+        if egarch_source == "Each stock + current portfolio":
+            for ticker in active:
+                egarch_series[ticker] = returns[ticker]
+        try:
+            egarch_series["Current portfolio"] = portfolio_return_series(
+                returns[active], weights.reindex(active)
+            )
+        except Exception as e:
+            st.error(f"Could not construct portfolio returns for EGARCH: {e}")
+
+        if st.button("Estimate EGARCH models", type="primary", key="run_egarch"):
+            fitted_results = {}
+            failures = {}
+            progress = st.progress(0.0)
+            names = list(egarch_series)
+            for i, name in enumerate(names):
+                try:
+                    fitted_results[name] = fit_egarch(
+                        egarch_series[name],
+                        distribution=egarch_distribution,
+                        forecast_horizon=egarch_horizon,
+                        simulations=egarch_simulations,
+                    )
+                except Exception as e:
+                    failures[name] = str(e)
+                progress.progress((i + 1) / max(len(names), 1))
+
+            st.session_state["egarch_results"] = fitted_results
+            st.session_state["egarch_failures"] = failures
+            st.session_state["egarch_settings"] = {
+                "distribution": egarch_distribution_label,
+                "horizon": egarch_horizon,
+            }
+
+        egarch_results = st.session_state.get("egarch_results", {})
+        egarch_failures = st.session_state.get("egarch_failures", {})
+        egarch_settings = st.session_state.get("egarch_settings", {})
+
+        if egarch_failures:
+            with st.expander("Models that could not be estimated", expanded=True):
+                for name, message in egarch_failures.items():
+                    st.warning(f"{name}: {message}")
+
+        if egarch_results:
+            st.caption(
+                f"Last successful run: {egarch_settings.get('distribution', 'N/A')} errors, "
+                f"{egarch_settings.get('horizon', 'N/A')}-day forecast."
+            )
+            diag = egarch_results_table(egarch_results)
+            st.markdown("**Estimation results and volatility forecasts**")
+            st.dataframe(
+                diag.style.format({
+                    "Log likelihood": "{:.2f}",
+                    "AIC": "{:.2f}",
+                    "BIC": "{:.2f}",
+                    "Omega": "{:.5f}",
+                    "Alpha (shock magnitude)": "{:.4f}",
+                    "Gamma (asymmetry)": "{:.4f}",
+                    "Beta (volatility persistence)": "{:.4f}",
+                    "Degrees of freedom": "{:.2f}",
+                    "Last conditional annualised volatility": "{:.2%}",
+                    "Forecast annualised volatility": "{:.2%}",
+                }),
+                width="stretch",
+            )
+
+            selected_model = st.selectbox(
+                "Inspect conditional volatility",
+                list(egarch_results.keys()),
+                key="egarch_selected_model",
+            )
+            selected_result = egarch_results[selected_model]
+            vol_history = selected_result["conditional_volatility"].to_frame()
+            st.line_chart(vol_history, height=320)
+            st.caption(
+                "Historical conditional volatility is annualised using 252 trading days. "
+                "It is a model estimate, not realised future volatility."
+            )
+
+            forecast_values = selected_result["forecast_annualised_volatility"]
+            forecast_table = pd.DataFrame({
+                "Forecast day": np.arange(1, len(forecast_values) + 1),
+                "Annualised volatility": forecast_values,
+            }).set_index("Forecast day")
+            fc_left, fc_right = st.columns([2, 1])
+            with fc_left:
+                st.markdown("**Forecast volatility by horizon**")
+                st.line_chart(forecast_table, height=260)
+            with fc_right:
+                st.metric(
+                    f"{len(forecast_values)}-day forecast annualised volatility",
+                    f"{forecast_values[-1]:.2%}",
+                )
+                st.metric(
+                    "Latest conditional annualised volatility",
+                    f"{selected_result['conditional_volatility'].iloc[-1]:.2%}",
+                )
+                gamma = selected_result["gamma"]
+                if np.isfinite(gamma):
+                    st.metric("Asymmetry coefficient (gamma)", f"{gamma:.4f}")
+                    if gamma < 0:
+                        st.caption("Negative-shock asymmetry: negative shocks have the larger volatility effect.")
+                    elif gamma > 0:
+                        st.caption("Positive-shock asymmetry: positive shocks have the larger volatility effect.")
+                    else:
+                        st.caption("Estimated asymmetry is approximately zero.")
+
+            with st.expander("EGARCH interpretation and limitations"):
+                st.markdown(
+                    "- **Alpha:** response to the magnitude of the previous standardised shock.\n"
+                    "- **Gamma:** sign/asymmetry effect. Its sign interpretation follows the model parameterisation shown above.\n"
+                    "- **Beta:** persistence in log conditional variance; values closer to one generally imply slower decay of volatility shocks.\n"
+                    "- **Student-t errors:** allow heavier tails than a normal distribution.\n"
+                    "- **Forecasts:** multi-day forecasts use simulation. They are conditional on the fitted model and recent data, not guaranteed outcomes.\n"
+                    "- **Model risk:** EGARCH does not by itself model cross-asset dependence, jumps, liquidity risk or portfolio tail dependence."
+                )
+        else:
+            st.info(
+                "Choose the model settings and click **Estimate EGARCH models** to fit "
+                "volatility models using the same daily return history as the MPT analysis."
+            )
 
 
 def _in_streamlit() -> bool:
