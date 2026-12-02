@@ -9,9 +9,13 @@ prices, and computes:
   - the efficient frontier + Monte Carlo random portfolios
   - suggested rebalancing vs. your current weights
 
+The Streamlit page also uses LIVE prices (Yahoo Finance quotes, auto-refreshing),
+so position values, weights, MPT metrics, rebalance amounts and VaR recalculate live.
+
 Usage:
     python app.py
     python app.py --years 5 --rf 0.04 --max-weight 0.30 --save
+    streamlit run app.py        # needs Streamlit >= 1.37 for live refresh
 """
 from __future__ import annotations
 
@@ -379,6 +383,9 @@ def main():
 # --------------------------------------------------------------------------- #
 def run_streamlit():
     import re
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+
     import streamlit as st
     from factor_based import (fetch_asset_returns, load_fama_french_data, prepare_excess_returns,
                               estimate_factor_exposures, portfolio_factor_exposure, factor_attribution,
@@ -387,10 +394,42 @@ def run_streamlit():
     st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
     st.title("Portfolio Analysis: Modern Portfolio Theory")
 
+    # ---- Live price helpers ----
+    @st.cache_data(show_spinner=False, ttl=10)
+    def get_live_prices(tickers: tuple) -> dict:
+        """Latest traded price per ticker (cached 10s so reruns don't hammer Yahoo)."""
+        import yfinance as yf
+
+        def one(t):
+            try:
+                p = yf.Ticker(t).fast_info["last_price"]
+                return t, float(p) if p and np.isfinite(p) else None
+            except Exception:
+                return t, None
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            return {t: p for t, p in ex.map(one, tickers) if p is not None}
+
+    def live_refresh(seconds: int):
+        """Triggers a full app rerun every `seconds` (needs Streamlit >= 1.37)."""
+        st.session_state["_live_armed"] = False   # reset on every full run
+
+        @st.fragment(run_every=seconds)
+        def _tick():
+            if st.session_state.get("_live_armed"):
+                st.rerun()                         # timer fired -> full rerun
+            st.session_state["_live_armed"] = True
+
+        _tick()
+
     st.sidebar.header("Settings")
     years = st.sidebar.slider("Years of history", 1, 10, 5)
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
+    live_on = st.sidebar.toggle("Live prices", value=True)
+    live_secs = st.sidebar.select_slider("Refresh every (seconds)", [15, 30, 60, 120], value=30)
+    if live_on:
+        live_refresh(live_secs)
 
     usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
 
@@ -480,8 +519,14 @@ def run_streamlit():
     prices_ff = prices.ffill()
     latest = prices_ff.iloc[-1]
 
+    # Live quotes (fall back to last close, then to the CSV price)
+    live = get_live_prices(tuple(all_t)) if live_on else {}
+    live_time = datetime.now()
+
     def px(t):
-        v = latest.get(t)
+        v = live.get(t)
+        if v is None:
+            v = latest.get(t)
         return float(v) if v is not None and pd.notna(v) else float(orig.at[t, "current_price"])
 
     price = pd.Series({t: px(t) for t in all_t})
@@ -519,7 +564,11 @@ def run_streamlit():
 
     st.metric("Total portfolio value (latest prices)", f"${total:,.2f}",
               f"{usd(total - o_total)} vs original at latest prices (${o_total:,.0f})")
-    st.caption(f"Latest prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
+    if live:
+        st.caption(f"🟢 Live prices as of {live_time:%H:%M:%S} ({len(live)}/{len(all_t)} tickers live, "
+                   f"refreshing every {live_secs}s). Others fall back to the last close.")
+    else:
+        st.caption(f"Latest prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
 
     n = len(active)
     if n == 0:
@@ -666,7 +715,6 @@ def run_streamlit():
                 "The normal-distribution assumption tends to understate the risk of extreme days."
             )
 
-
     with tab_factor:
         st.subheader("Fama-French 5-factor exposures and factor-based construction")
         st.caption("Academic daily Fama-French factors (Mkt-RF, SMB, HML, RMW, CMA). Stock returns are converted to excess returns using the daily RF column. Factor data are percentages in the CSV and are converted to decimals by the loader.")
@@ -679,9 +727,15 @@ def run_streamlit():
         ff_path = Path(__file__).parent / "data" / "F-F_Research_Data_5_Factors_2x3_daily.csv"
         if not ff_path.exists():
             ff_path = Path(__file__).parent / "F-F_Research_Data_5_Factors_2x3_daily.csv"
+
+        # Cache the history download so live reruns don't re-download it every tick
+        @st.cache_data(show_spinner=False, ttl=3600)
+        def get_factor_asset_returns(tickers: tuple, yrs: int) -> pd.DataFrame:
+            return fetch_asset_returns(list(tickers), yrs)
+
         try:
             with st.spinner("Loading Fama-French data, downloading stock returns and estimating HAC regressions..."):
-                factor_asset_returns_raw = fetch_asset_returns(active, min(factor_years, 10))
+                factor_asset_returns_raw = get_factor_asset_returns(tuple(active), min(factor_years, 10))
                 ff_factors_all, ff_rf_all = load_fama_french_data(ff_path)
                 ff_latest_date = ff_factors_all.index.max()
                 market_latest_date = factor_asset_returns_raw.index.max()
@@ -773,7 +827,6 @@ def run_streamlit():
             st.markdown("**Approximate historical factor contribution**")
             st.dataframe(attribution.style.format({"Exposure": "{:.3f}", "Annual factor return": "{:.2%}", "Estimated contribution": "{:.2%}"}), width="stretch")
             st.caption("This is a linear beta × average factor-return approximation, not an exact realised portfolio return decomposition or forecast. The optimiser's return estimate is historical arithmetic mean annualised; it is not a prediction.")
-
 
     # ---- EGARCH volatility modelling ----
     with tab_egarch:
