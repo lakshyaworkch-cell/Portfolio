@@ -340,7 +340,7 @@ def run_analysis(
         "corr": returns[tickers].corr(),
         "summary": summary,
         "weights": weights,
-        "frontier": efficient_frontier(mu, cov, max_weight),
+        "frontier": efficient_frontier(mu, cov, max_weight, points=20),
         "random": random_portfolios(mu, cov, rf),
         "rf": rf,
         "label": label,
@@ -479,35 +479,22 @@ def run_streamlit():
     st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
     st.markdown(APP_CSS, unsafe_allow_html=True)
     st.title("Portfolio Analysis: Modern Portfolio Theory")
-    st.caption("Build a portfolio from any US-listed stock and analyse it at live prices.")
+    st.caption("Build a portfolio from US-listed stocks using a manually refreshed, static price snapshot.")
 
-    # ---- Live price helpers ----
-    @st.cache_data(show_spinner=False, ttl=10)
+    # ---- Manual price snapshot helpers ----
     def get_live_prices(tickers: tuple) -> dict:
-        """Latest traded price per ticker (cached 10s so reruns don't hammer Yahoo)."""
+        """Fetch quotes only when explicitly requested or when a ticker is first added."""
         import yfinance as yf
 
         def one(t):
             try:
                 p = yf.Ticker(t).fast_info["last_price"]
-                return t, float(p) if p and np.isfinite(p) else None
+                return t, float(p) if p is not None and np.isfinite(p) else None
             except Exception:
                 return t, None
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            return {t: p for t, p in ex.map(one, tickers) if p is not None}
-
-    def live_refresh(seconds: int):
-        """Triggers a full app rerun every `seconds` (needs Streamlit >= 1.37)."""
-        st.session_state["_live_armed"] = False   # reset on every full run
-
-        @st.fragment(run_every=seconds)
-        def _tick():
-            if st.session_state.get("_live_armed"):
-                st.rerun()                         # timer fired -> full rerun
-            st.session_state["_live_armed"] = True
-
-        _tick()
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(tickers)))) as ex:
+            return dict(ex.map(one, tickers))
 
     @st.cache_data(show_spinner="Loading the US stock list (NASDAQ + NYSE)...", ttl=86400)
     def get_universe():
@@ -529,11 +516,8 @@ def run_streamlit():
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
     st.sidebar.divider()
-    live_on = st.sidebar.toggle("Live prices", value=True)
-    live_secs = st.sidebar.select_slider("Refresh every (seconds)", [15, 30, 60, 120], value=30,
-                                         disabled=not live_on)
-    if live_on:
-        live_refresh(live_secs)
+    st.sidebar.caption("Stock prices stay fixed until you request an update.")
+    refresh_prices = st.sidebar.button("Refresh stock prices", type="primary")
 
     # ---- Stock universe ----
     uni_all, uni_src = get_universe()
@@ -602,7 +586,7 @@ def run_streamlit():
         getattr(st, msg[0])(msg[1])
 
     if not st.session_state["added"]:
-        st.info("Your portfolio is empty. Add at least 2 stocks above to see live values and the MPT analysis.")
+        st.info("Your portfolio is empty. Add at least 2 stocks above to see portfolio values and the MPT analysis.")
         st.stop()
 
     @st.cache_data(show_spinner=False, ttl=3600)
@@ -634,15 +618,40 @@ def run_streamlit():
     prices_ff = prices.ffill()
     latest = prices_ff.iloc[-1]
 
-    # Live quotes (fall back to the last close if a live quote isn't available)
-    live = get_live_prices(tuple(all_t)) if live_on else {}
-    live_time = datetime.now()
+    # ---- Static price snapshot ----
+    # Quotes are fetched once per ticker and kept in session state. They are not
+    # refreshed by ordinary Streamlit reruns (e.g. changing shares or settings).
+    st.session_state.setdefault("price_snapshot", {})
+    st.session_state.setdefault("price_snapshot_time", None)
+    snapshot = st.session_state["price_snapshot"]
+
+    # Remove snapshots for stocks that are no longer in the portfolio.
+    for ticker in list(snapshot):
+        if ticker not in all_t:
+            snapshot.pop(ticker, None)
+
+    # A manual refresh clears the snapshot; missing quotes are fetched below.
+    if refresh_prices:
+        snapshot.clear()
+        st.session_state["price_snapshot_time"] = None
+
+    missing = [ticker for ticker in all_t if ticker not in snapshot]
+    if missing:
+        with st.spinner("Fetching prices for newly added stocks..."):
+            fetched = get_live_prices(tuple(missing))
+        # Store None too, so a failed quote does not trigger a network retry on
+        # every rerun. The historical closing price is used as its fallback.
+        snapshot.update({ticker: fetched.get(ticker) for ticker in missing})
+        if any(value is not None for value in fetched.values()):
+            st.session_state["price_snapshot_time"] = datetime.now()
+
+    live = {ticker: value for ticker, value in snapshot.items() if value is not None}
 
     def px(t):
-        v = live.get(t)
-        if v is None:
-            v = latest.get(t)
-        return float(v)
+        value = snapshot.get(t)
+        if value is None:
+            value = latest.get(t)
+        return float(value)
 
     price = pd.Series({t: px(t) for t in all_t})
     company = pd.Series({t: names.get(t) or t for t in all_t})
@@ -660,7 +669,7 @@ def run_streamlit():
             h2.button("Clear all", on_click=clear_added, key="clear_btn", width="stretch")
 
             head = st.columns(widths, vertical_alignment="center")
-            for col, (name, al) in zip(head, [("Stock", "left"), ("Live price", "right"), ("Shares", "right"),
+            for col, (name, al) in zip(head, [("Stock", "left"), ("Price snapshot", "right"), ("Shares", "right"),
                                               ("Value", "right"), ("Weight", "right"), ("", "left")]):
                 cell(col, name, al, head=True)
 
@@ -695,13 +704,19 @@ def run_streamlit():
     with kpi_col:
         st.metric("Total value", f"${total:,.2f}")
         st.metric("Stocks in portfolio", f"{len(active)}")
-        if live:
-            st.markdown(f"<span class='pill'>🟢 Live · {live_time:%H:%M:%S}</span>", unsafe_allow_html=True)
-            st.caption(f"{len(live)}/{len(all_t)} tickers live, refreshing every {live_secs}s. "
-                       "Others use the last close.")
+        snapshot_time = st.session_state.get("price_snapshot_time")
+        if snapshot_time:
+            st.markdown(
+                f"<span class='pill'>Price snapshot · {snapshot_time:%d %b %Y %H:%M:%S}</span>",
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"{len(live)}/{len(all_t)} tickers have a fetched quote. "
+                "Prices remain fixed until you click Refresh stock prices; missing quotes use the last close."
+            )
         else:
-            st.markdown("<span class='pill'>Last close</span>", unsafe_allow_html=True)
-            st.caption(f"Prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
+            st.markdown("<span class='pill'>Historical closing prices</span>", unsafe_allow_html=True)
+            st.caption(f"Prices are the last close on {prices_ff.index[-1]:%d %b %Y}. Click Refresh stock prices to request quotes.")
 
     n = len(active)
     if n < 2:
