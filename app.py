@@ -12,13 +12,14 @@ is cached to data/us_tickers.csv so the app still works if the site is briefly u
 The command-line version (python app.py) still reads holdings from data/portfolio.csv.
 
 Usage:
-    streamlit run app.py        # blank portfolio, full US universe, live prices (Streamlit >= 1.37)
+    streamlit run app.py        # blank portfolio, full US universe, live prices (Streamlit >= 1.50)
     python app.py               # CLI using data/portfolio.csv
     python app.py --years 5 --rf 0.04 --max-weight 0.30 --save
 """
 from __future__ import annotations
 
 import argparse
+import html
 import io
 import re
 from pathlib import Path
@@ -53,6 +54,30 @@ DARK_RC = {
     "xtick.color": MUTED, "ytick.color": MUTED, "grid.color": GRID,
     "axes.titlecolor": TEXT, "font.size": 11,
 }
+
+# Page styling: narrower content width, tidy metric cards, aligned table cells
+APP_CSS = """
+<style>
+.block-container {max-width: 1280px; padding-top: 2.2rem; padding-bottom: 3rem;}
+h1 {font-size: 2rem !important; margin-bottom: 0.2rem;}
+h2, h3 {margin-top: 0.4rem !important;}
+div[data-testid="stMetric"] {
+    background: rgba(128,128,128,0.07); border: 1px solid rgba(128,128,128,0.22);
+    border-radius: 10px; padding: 10px 14px;
+}
+div[data-testid="stMetricValue"] {font-size: 1.5rem;}
+div[data-testid="stNumberInput"] input {text-align: right;}
+.cell {display: flex; align-items: center; min-height: 40px; font-size: 0.95rem;
+       white-space: nowrap; overflow: hidden;}
+.cell.right {justify-content: flex-end; text-align: right;}
+.cell.head {font-weight: 600; font-size: 0.75rem; text-transform: uppercase;
+            letter-spacing: 0.05em; opacity: 0.65; min-height: 28px;}
+.cell .sub {opacity: 0.55; font-size: 0.8rem; margin-left: 8px; overflow: hidden;
+            text-overflow: ellipsis; min-width: 0;}
+.pill {display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.8rem;
+       background: rgba(128,128,128,0.12); border: 1px solid rgba(128,128,128,0.25);}
+</style>
+"""
 
 
 # --------------------------------------------------------------------------- #
@@ -95,11 +120,11 @@ def load_us_universe() -> tuple[pd.DataFrame, str]:
             df.to_csv(UNIVERSE_CACHE, index=False)
         except Exception:
             pass
-        return df, "Nasdaq Trader symbol directory (live download)"
+        return df, "Nasdaq Trader (live download)"
     except Exception:
         if UNIVERSE_CACHE.exists():
             try:
-                return pd.read_csv(UNIVERSE_CACHE, dtype=str).fillna(""), "local cache data/us_tickers.csv"
+                return pd.read_csv(UNIVERSE_CACHE, dtype=str).fillna(""), "local cache (data/us_tickers.csv)"
             except Exception:
                 pass
         df = pd.DataFrame({"ticker": FALLBACK_TICKERS, "name": FALLBACK_TICKERS,
@@ -345,7 +370,7 @@ def plot_results(res: dict, save: bool = False, extra: dict | None = None):
 
     rc = DARK_RC
     with plt.rc_context(rc):
-        fig, ax = plt.subplots(figsize=(11, 7))
+        fig, ax = plt.subplots(figsize=(10, 6.2))
 
         r = res["random"]
         sc = ax.scatter(r["volatility"], r["return"], c=r["sharpe"], cmap="plasma", s=6, alpha=0.55)
@@ -400,7 +425,7 @@ def plot_var_contribution(table: pd.DataFrame):
     from matplotlib.ticker import PercentFormatter
 
     with plt.rc_context(DARK_RC):
-        fig, ax = plt.subplots(figsize=(10, 4.8))
+        fig, ax = plt.subplots(figsize=(9, 4.8))
         x, wd = np.arange(len(table)), 0.4
         ax.bar(x - wd / 2, table["Weight"] * 100, wd, color="#4cc9f0", label="Share of portfolio value")
         ax.bar(x + wd / 2, table["% of VaR"] * 100, wd, color="#ff6b6b", label="Share of portfolio VaR")
@@ -452,7 +477,9 @@ def run_streamlit():
                               construct_factor_portfolio, STYLE_FACTORS, FF5_COLUMNS)
 
     st.set_page_config(page_title="Portfolio MPT Analysis", layout="wide")
+    st.markdown(APP_CSS, unsafe_allow_html=True)
     st.title("Portfolio Analysis: Modern Portfolio Theory")
+    st.caption("Build a portfolio from any US-listed stock and analyse it at live prices.")
 
     # ---- Live price helpers ----
     @st.cache_data(show_spinner=False, ttl=10)
@@ -486,40 +513,32 @@ def run_streamlit():
     def get_universe():
         return load_us_universe()
 
+    # ---- Small layout helpers ----
+    def cell(target, text, align="left", head=False, bold=False):
+        """One aligned table cell (HTML so numbers can be right-aligned)."""
+        cls = f"cell {align}" + (" head" if head else "")
+        style = " style='font-weight:600'" if bold else ""
+        target.markdown(f"<div class='{cls}'{style}>{text}</div>", unsafe_allow_html=True)
+
+    money = lambda v: f"&#36;{v:,.2f}"          # &#36; = "$" (avoids Markdown math parsing)
+    usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
+
+    # ---- Sidebar ----
     st.sidebar.header("Settings")
     years = st.sidebar.slider("Years of history", 1, 10, 5)
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
+    st.sidebar.divider()
     live_on = st.sidebar.toggle("Live prices", value=True)
-    live_secs = st.sidebar.select_slider("Refresh every (seconds)", [15, 30, 60, 120], value=30)
+    live_secs = st.sidebar.select_slider("Refresh every (seconds)", [15, 30, 60, 120], value=30,
+                                         disabled=not live_on)
     if live_on:
         live_refresh(live_secs)
-
-    usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
 
     # ---- Stock universe ----
     uni_all, uni_src = get_universe()
     names = uni_all.set_index("ticker")["name"].to_dict()
-
-    # ---- Build your portfolio (starts blank) ----
-    st.subheader("Build your portfolio")
-    st.caption("Your portfolio starts empty. Search any US-listed stock, choose a number of shares and add it. "
-               "Every position is valued at its live price, and all numbers below update automatically.")
     st.session_state.setdefault("added", {})
-
-    f1, f2, _ = st.columns([2, 1.2, 2.5], vertical_alignment="bottom")
-    ex_options = sorted(uni_all["exchange"].unique())
-    ex_default = [e for e in ["NASDAQ", "NYSE"] if e in ex_options] or ex_options
-    exch = f1.multiselect("Exchanges", ex_options, default=ex_default, key="exch_filter")
-    incl_etf = f2.checkbox("Include ETFs", value=False, key="incl_etf")
-    uni = uni_all[uni_all["exchange"].isin(exch)]
-    if not incl_etf:
-        uni = uni[uni["etf"] != "Y"]
-    uni = uni.sort_values("ticker")
-    options = uni["ticker"].tolist()
-    labels = {t: f"{t}: {n} ({e})" for t, n, e in zip(uni["ticker"], uni["name"], uni["exchange"])}
-    st.caption(f"{len(options):,} US-listed stocks available. Source: {uni_src}. "
-               "Click the box below and type a ticker or company name to search.")
 
     def add_picked():
         qty = float(st.session_state.get("new_qty", 10.0))
@@ -533,7 +552,7 @@ def run_streamlit():
         if not re.fullmatch(r"[A-Z0-9\-]{1,10}", t):
             st.session_state["add_msg"] = ("warning", "Enter a valid ticker, for example NVDA.")
         elif t in st.session_state["added"]:
-            st.session_state["add_msg"] = ("info", f"{t} is already in your portfolio. Change its shares in the table below.")
+            st.session_state["add_msg"] = ("info", f"{t} is already in your portfolio. Change its shares in the table.")
         else:
             st.session_state["added"][t] = qty
             st.session_state["new_ticker"] = ""
@@ -547,17 +566,36 @@ def run_streamlit():
             st.session_state.pop(f"sh_{t}", None)
         st.session_state["added"] = {}
 
-    b1, b2, b3 = st.columns([4, 1.2, 1], vertical_alignment="bottom")
-    b1.multiselect("Search and select stocks", options, key="pick_tickers",
-                   format_func=lambda t: labels.get(t, t), placeholder="Type a ticker or company name, e.g. NVDA or Apple")
-    b2.number_input("Shares (each)", min_value=1.0, value=10.0, step=1.0, format="%g", key="new_qty")
-    b3.button("Add selected", on_click=add_picked, key="add_pick_btn", type="primary")
+    # ---- Add stocks card ----
+    with st.container(border=True):
+        st.markdown("**Add stocks**")
+        s_col, q_col, a_col, f_col = st.columns([5, 1.2, 1.3, 1.1], vertical_alignment="bottom")
 
-    c1, c2, c3, c4 = st.columns([1.5, 1, 1.2, 3], vertical_alignment="bottom")
-    c1.text_input("Or type any ticker not in the list", key="new_ticker", placeholder="e.g. BRK-B", max_chars=10)
-    c2.button("Add ticker", on_click=add_custom, key="add_btn")
-    if st.session_state["added"]:
-        c3.button("Clear all stocks", on_click=clear_added, key="clear_btn")
+        with f_col:
+            with st.popover("Filters", width="stretch"):
+                ex_options = sorted(uni_all["exchange"].unique())
+                ex_default = [e for e in ["NASDAQ", "NYSE"] if e in ex_options] or ex_options
+                exch = st.multiselect("Exchanges", ex_options, default=ex_default, key="exch_filter")
+                incl_etf = st.checkbox("Include ETFs", value=False, key="incl_etf")
+
+        uni = uni_all[uni_all["exchange"].isin(exch)]
+        if not incl_etf:
+            uni = uni[uni["etf"] != "Y"]
+        uni = uni.sort_values("ticker")
+        options = uni["ticker"].tolist()
+        labels = {t: f"{t}: {n} ({e})" for t, n, e in zip(uni["ticker"], uni["name"], uni["exchange"])}
+
+        s_col.multiselect("Search by ticker or company", options, key="pick_tickers",
+                          format_func=lambda t: labels.get(t, t),
+                          placeholder="e.g. NVDA or Apple")
+        q_col.number_input("Shares each", min_value=1.0, value=10.0, step=1.0, format="%g", key="new_qty")
+        a_col.button("Add selected", on_click=add_picked, key="add_pick_btn", type="primary", width="stretch")
+        st.caption(f"{len(options):,} US-listed stocks · source: {uni_src}")
+
+        with st.expander("Add a ticker that isn't in the list"):
+            x1, x2, _ = st.columns([2, 1, 4], vertical_alignment="bottom")
+            x1.text_input("Ticker", key="new_ticker", placeholder="e.g. BRK-B", max_chars=10)
+            x2.button("Add ticker", on_click=add_custom, key="add_btn", width="stretch")
 
     msg = st.session_state.pop("add_msg", None)
     if msg:
@@ -610,35 +648,60 @@ def run_streamlit():
     company = pd.Series({t: names.get(t) or t for t in all_t})
     purchase = price.copy()  # no cost basis for a blank portfolio
 
-    # ---- Compact table: one row per stock ----
-    widths = [2.6, 1.3, 1.5, 1.6, 0.9]
-    shares = {}
-    with st.columns([3, 2])[0]:
-        for col, name in zip(st.columns(widths), ["Stock", "Live price", "Shares", "Value", "Remove"]):
-            col.markdown(f"**{name}**")
-        for t in all_t:
-            r = st.columns(widths, vertical_alignment="center")
-            r[0].markdown(f"**{t}** {company[t] if company[t] != t else ''}")
-            r[1].markdown(f"${price[t]:,.2f}")
-            shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=float(added[t]), step=1.0,
-                                          format="%g", key=f"sh_{t}", label_visibility="collapsed")
-            r[3].markdown(f"${shares[t] * price[t]:,.2f}")
-            r[4].button("✕", key=f"rm_{t}", on_click=remove_stock, args=(t,), help=f"Remove {t}")
+    # ---- Holdings card: aligned table (left) + key figures (right) ----
+    widths = [3.0, 1.2, 1.3, 1.5, 1.0, 0.6]
+    shares, weight_slots = {}, {}
+    tbl_col, kpi_col = st.columns([3.2, 1.2])
 
-        active = [t for t in all_t if shares[t] > 0]
-        total_shares = sum(shares[t] for t in active)
-        total = sum(shares[t] * price[t] for t in active)
-        tr = st.columns(widths)
-        tr[0].markdown("**TOTAL**")
-        tr[2].markdown(f"**{total_shares:,.2f}**")
-        tr[3].markdown(f"**${total:,.2f}**")
+    with tbl_col:
+        with st.container(border=True):
+            h1, h2 = st.columns([4, 1], vertical_alignment="center")
+            h1.markdown("**Your holdings**")
+            h2.button("Clear all", on_click=clear_added, key="clear_btn", width="stretch")
 
-    st.metric("Total portfolio value (live prices)", f"${total:,.2f}")
-    if live:
-        st.caption(f"🟢 Live prices as of {live_time:%H:%M:%S} ({len(live)}/{len(all_t)} tickers live, "
-                   f"refreshing every {live_secs}s). Others fall back to the last close.")
-    else:
-        st.caption(f"Latest prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
+            head = st.columns(widths, vertical_alignment="center")
+            for col, (name, al) in zip(head, [("Stock", "left"), ("Live price", "right"), ("Shares", "right"),
+                                              ("Value", "right"), ("Weight", "right"), ("", "left")]):
+                cell(col, name, al, head=True)
+
+            for t in all_t:
+                r = st.columns(widths, vertical_alignment="center")
+                nm = company[t] if company[t] != t else ""
+                cell(r[0], f"<span style='font-weight:600'>{html.escape(t)}</span>"
+                           f"<span class='sub'>{html.escape(nm)}</span>")
+                cell(r[1], money(price[t]), "right")
+                shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=float(added[t]), step=1.0,
+                                              format="%g", key=f"sh_{t}", label_visibility="collapsed")
+                cell(r[3], money(shares[t] * price[t]), "right")
+                weight_slots[t] = r[4].empty()
+                r[5].button("✕", key=f"rm_{t}", on_click=remove_stock, args=(t,), help=f"Remove {t}",
+                            type="tertiary")
+
+            active = [t for t in all_t if shares[t] > 0]
+            total_shares = sum(shares[t] for t in active)
+            total = sum(shares[t] * price[t] for t in active)
+
+            for t in all_t:
+                w = (shares[t] * price[t] / total) if total > 0 else 0.0
+                cell(weight_slots[t], f"{w:.1%}", "right")
+
+            st.divider()
+            tr = st.columns(widths, vertical_alignment="center")
+            cell(tr[0], "Total", bold=True)
+            cell(tr[2], f"{total_shares:,.2f}", "right", bold=True)
+            cell(tr[3], money(total), "right", bold=True)
+            cell(tr[4], "100.0%" if total > 0 else "–", "right", bold=True)
+
+    with kpi_col:
+        st.metric("Total value", f"${total:,.2f}")
+        st.metric("Stocks in portfolio", f"{len(active)}")
+        if live:
+            st.markdown(f"<span class='pill'>🟢 Live · {live_time:%H:%M:%S}</span>", unsafe_allow_html=True)
+            st.caption(f"{len(live)}/{len(all_t)} tickers live, refreshing every {live_secs}s. "
+                       "Others use the last close.")
+        else:
+            st.markdown("<span class='pill'>Last close</span>", unsafe_allow_html=True)
+            st.caption(f"Prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
 
     n = len(active)
     if n < 2:
@@ -675,43 +738,37 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    tab_mpt, tab_var, tab_factor, tab_egarch = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction", "EGARCH volatility"])
+    tab_mpt, tab_var, tab_factor, tab_egarch = st.tabs(
+        ["MPT analysis", "VaR", "Factor-based construction", "EGARCH volatility"])
 
+    # ------------------------------------------------------------------ MPT
     with tab_mpt:
-        st.subheader("Your portfolio")
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Total value", usd(total))
-        m2.metric("Expected return", f"{y_ret:.1%}")
-        m3.metric("Volatility", f"{y_vol:.1%}")
-        m4.metric("Sharpe ratio", f"{y_sh:.2f}")
-        m5.metric("Stocks", f"{n}")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Expected return", f"{y_ret:.1%}")
+        m2.metric("Volatility", f"{y_vol:.1%}")
+        m3.metric("Sharpe ratio", f"{y_sh:.2f}")
+        m4.metric("Stocks", f"{n}")
 
-        st.subheader("Holdings at live prices")
-        hold = pd.DataFrame({
-            "Company": company[active], "Shares": sh[active], "Live price ($)": price[active],
-            "Value ($)": mod["market_value"], "Weight": weights,
-        })
-        hold.index.name = "Ticker"
-        st.dataframe(hold.style.format({"Shares": "{:,.2f}", "Live price ($)": "${:,.2f}",
-                                        "Value ($)": usd, "Weight": "{:.1%}"}), width="stretch")
-
-        st.subheader("Your portfolio vs optimised portfolios")
-        st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
-                     width="stretch")
         left, right = st.columns([3, 2])
         with left:
+            st.subheader("Efficient frontier")
             st.pyplot(plot_results(res))
         with right:
-            st.markdown(f"**Weights and suggested rebalance (value ${total:,.0f})**")
+            st.subheader("Your portfolio vs optimised")
+            st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
+                         width="content")
+            st.subheader("Weights and rebalance")
+            st.caption(f"Portfolio value {usd(total)}")
             fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
             fmt["Rebalance to Max Sharpe ($)"] = usd
-            st.dataframe(res["weights"].style.format(fmt), width="stretch")
+            st.dataframe(res["weights"].style.format(fmt), width="content")
 
         st.subheader("Correlation matrix")
         st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
-                     width="stretch")
+                     width="content")
         st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
 
+    # ------------------------------------------------------------------ VaR
     with tab_var:
         st.caption("Parametric (variance-covariance) Value at Risk in dollars, for your stocks, shares and "
                    "live prices. Assumes normally distributed returns with zero mean.")
@@ -739,26 +796,30 @@ def run_streamlit():
         )
         st.caption(f"Component VaR adds up to the portfolio VaR ({usd(tbl['Component VaR ($)'].sum())}). "
                    "Stocks whose % of VaR is bigger than their weight add more risk than their size suggests.")
-        st.pyplot(plot_var_contribution(vr["table"]))
 
-        with st.expander("What do these three measures mean?"):
-            st.markdown(
-                "- **Marginal VaR**: how much the portfolio VaR rises if you put one more $1,000 into that stock "
-                "(a rate of change).\n"
-                "- **Component VaR**: that stock's share of today's portfolio VaR (marginal VaR x position size). "
-                "The components add up exactly to the portfolio VaR.\n"
-                "- **Incremental VaR**: the exact change in portfolio VaR from holding the whole position "
-                "versus not holding it at all. It is close to Component VaR for small positions and differs for large ones.\n"
-                "- **Standalone VaR**: the stock's VaR on its own. Their sum minus portfolio VaR is the diversification benefit.\n\n"
-                "VaR is the loss you would not expect to exceed at the chosen confidence over the horizon. "
-                "The normal-distribution assumption tends to understate the risk of extreme days."
-            )
+        cl, cr = st.columns([3, 2])
+        with cl:
+            st.pyplot(plot_var_contribution(vr["table"]))
+        with cr:
+            with st.expander("What do these measures mean?", expanded=True):
+                st.markdown(
+                    "- **Marginal VaR**: how much the portfolio VaR rises if you put one more $1,000 into that stock "
+                    "(a rate of change).\n"
+                    "- **Component VaR**: that stock's share of today's portfolio VaR (marginal VaR x position size). "
+                    "The components add up exactly to the portfolio VaR.\n"
+                    "- **Incremental VaR**: the exact change in portfolio VaR from holding the whole position "
+                    "versus not holding it at all. It is close to Component VaR for small positions and differs for large ones.\n"
+                    "- **Standalone VaR**: the stock's VaR on its own. Their sum minus portfolio VaR is the diversification benefit.\n\n"
+                    "VaR is the loss you would not expect to exceed at the chosen confidence over the horizon. "
+                    "The normal-distribution assumption tends to understate the risk of extreme days."
+                )
 
+    # --------------------------------------------------------------- Factor
     with tab_factor:
         st.subheader("Fama-French 5-factor exposures and factor-based construction")
         st.caption("Academic daily Fama-French factors (Mkt-RF, SMB, HML, RMW, CMA). Stock returns are converted to excess returns using the daily RF column. Factor data are percentages in the CSV and are converted to decimals by the loader.")
 
-        factor_years = st.slider(
+        factor_years = st.columns([1, 2])[0].slider(
             "Factor regression lookback (years)", min_value=1, max_value=10, value=5, step=1,
             help="Limits the available stock and Fama-French observations to the selected trailing period.",
             key="factor_lookback_years",
@@ -808,13 +869,13 @@ def run_streamlit():
 
         current_factor_weights = pd.Series(weights, index=weights.index)
         current_exposure = portfolio_factor_exposure(current_factor_weights, betas)
-        fc1, fc2 = st.columns(2)
+        fc1, fc2 = st.columns([3, 1.4])
         with fc1:
             st.markdown("**Stock-level factor exposures (regression betas)**")
-            st.dataframe(betas.style.format("{:.3f}"), width="stretch")
+            st.dataframe(betas.style.format("{:.3f}"), width="content")
         with fc2:
-            st.markdown("**Current portfolio factor exposures**")
-            st.dataframe(current_exposure.rename("Current exposure").to_frame().style.format("{:.3f}"), width="stretch")
+            st.markdown("**Current portfolio exposures**")
+            st.dataframe(current_exposure.rename("Exposure").to_frame().style.format("{:.3f}"), width="content")
         st.markdown("**Regression diagnostics (HAC/Newey-West)**")
         st.dataframe(factor_diagnostics.style.format({"Alpha (daily)": "{:.4%}", "Alpha (annualised, arithmetic)": "{:.2%}", "R-squared": "{:.3f}", "Adjusted R-squared": "{:.3f}", "Residual volatility (annualised)": "{:.2%}"}), width="stretch")
         with st.expander("How to interpret statistical significance"):
@@ -822,10 +883,11 @@ def run_streamlit():
 
         st.divider()
         st.markdown("**Construct a factor-aware portfolio**")
-        mode_label = st.radio("Construction approach", ["Factor neutral", "Smart beta"], horizontal=True, key="factor_mode")
+        fm1, fm2, fm3 = st.columns([1.2, 1.2, 1.6], vertical_alignment="bottom")
+        mode_label = fm1.radio("Construction approach", ["Factor neutral", "Smart beta"], key="factor_mode")
         factor_mode = "neutral" if mode_label == "Factor neutral" else "smart_beta"
-        objective = st.selectbox("Optimisation objective", ["Minimum volatility", "Maximum Sharpe"], key="factor_objective")
-        factor_tolerance = st.slider("Exposure tolerance", 0.05, 0.50, 0.15, 0.05, help="Allowed deviation around each target beta.", key="factor_tol")
+        objective = fm2.selectbox("Optimisation objective", ["Minimum volatility", "Maximum Sharpe"], key="factor_objective")
+        factor_tolerance = fm3.slider("Exposure tolerance", 0.05, 0.50, 0.15, 0.05, help="Allowed deviation around each target beta.", key="factor_tol")
         target_exposures = {}
         if factor_mode == "smart_beta":
             st.caption("Set desired style-factor tilts. Market (Mkt-RF) exposure is targeted around 1.0.")
@@ -857,17 +919,20 @@ def run_streamlit():
             q3.metric("Sharpe ratio", f"{fs['Sharpe']:.2f}")
             q4.metric("Covariance estimator", fs["Covariance estimator"])
             factor_weight_table = pd.DataFrame({"Current weight": current_factor_weights, "Factor portfolio weight": fw, "Change": fw - current_factor_weights}).fillna(0)
-            st.markdown("**Recommended factor portfolio weights**")
-            st.dataframe(factor_weight_table.style.format("{:.2%}"), width="stretch")
-            st.markdown("**Current vs constructed factor exposures**")
-            exposure_compare = pd.DataFrame({"Current": current_exposure, "Factor portfolio": fe, "Target": pd.Series(fs["Targets"])})
-            st.dataframe(exposure_compare.style.format("{:.3f}"), width="stretch")
+            rl, rr = st.columns([1, 1])
+            with rl:
+                st.markdown("**Recommended factor portfolio weights**")
+                st.dataframe(factor_weight_table.style.format("{:.2%}"), width="content")
+            with rr:
+                st.markdown("**Current vs constructed factor exposures**")
+                exposure_compare = pd.DataFrame({"Current": current_exposure, "Factor portfolio": fe, "Target": pd.Series(fs["Targets"])})
+                st.dataframe(exposure_compare.style.format("{:.3f}"), width="content")
             attribution = factor_attribution(fw, betas, factor_result["factor_returns"])
             st.markdown("**Approximate historical factor contribution**")
-            st.dataframe(attribution.style.format({"Exposure": "{:.3f}", "Annual factor return": "{:.2%}", "Estimated contribution": "{:.2%}"}), width="stretch")
+            st.dataframe(attribution.style.format({"Exposure": "{:.3f}", "Annual factor return": "{:.2%}", "Estimated contribution": "{:.2%}"}), width="content")
             st.caption("This is a linear beta × average factor-return approximation, not an exact realised portfolio return decomposition or forecast. The optimiser's return estimate is historical arithmetic mean annualised; it is not a prediction.")
 
-    # ---- EGARCH volatility modelling ----
+    # --------------------------------------------------------------- EGARCH
     with tab_egarch:
         st.subheader("EGARCH(1,1,1): conditional volatility and asymmetric shocks")
         st.caption(
@@ -985,7 +1050,7 @@ def run_streamlit():
             )
             selected_result = egarch_results[selected_model]
             vol_history = selected_result["conditional_volatility"].to_frame()
-            st.line_chart(vol_history, height=320)
+            st.line_chart(vol_history, height=300)
             st.caption(
                 "Historical conditional volatility is annualised using 252 trading days. "
                 "It is a model estimate, not realised future volatility."
@@ -999,7 +1064,7 @@ def run_streamlit():
             fc_left, fc_right = st.columns([2, 1])
             with fc_left:
                 st.markdown("**Forecast volatility by horizon**")
-                st.line_chart(forecast_table, height=260)
+                st.line_chart(forecast_table, height=240)
             with fc_right:
                 st.metric(
                     f"{len(forecast_values)}-day forecast annualised volatility",
