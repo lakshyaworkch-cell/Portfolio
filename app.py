@@ -1,21 +1,17 @@
 """
 Modern Portfolio Theory (MPT) analysis.
 
-Reads holdings from data/portfolio.csv (no hardcoded portfolio), pulls historical
-prices, and computes:
-  - annualised returns, volatility, covariance and correlation
-  - your current portfolio's risk/return/Sharpe
-  - minimum-variance and maximum-Sharpe (tangency) portfolios (long-only)
-  - the efficient frontier + Monte Carlo random portfolios
-  - suggested rebalancing vs. your current weights
+The Streamlit page starts with a BLANK portfolio. The user adds their own stocks and
+share counts, every position is valued at a LIVE price (Yahoo Finance quotes,
+auto-refreshing), and all calculations (value, weights, MPT metrics, rebalance amounts,
+VaR) recalculate from those live prices.
 
-The Streamlit page also uses LIVE prices (Yahoo Finance quotes, auto-refreshing),
-so position values, weights, MPT metrics, rebalance amounts and VaR recalculate live.
+The command-line version (python app.py) still reads holdings from data/portfolio.csv.
 
 Usage:
-    python app.py
+    streamlit run app.py        # blank portfolio, live prices (Streamlit >= 1.37)
+    python app.py               # CLI using data/portfolio.csv
     python app.py --years 5 --rf 0.04 --max-weight 0.30 --save
-    streamlit run app.py        # needs Streamlit >= 1.37 for live refresh
 """
 from __future__ import annotations
 
@@ -28,6 +24,9 @@ from scipy.optimize import minimize
 
 TRADING_DAYS = 252
 DEFAULT_PORTFOLIO = Path(__file__).parent / "data" / "portfolio.csv"
+
+POPULAR_TICKERS = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "JPM", "V", "JNJ",
+                   "WMT", "XOM", "KO", "DIS", "NFLX", "AMD", "BRK-B", "PG", "UNH", "HD"]
 
 # Dark theme palette
 BG = "#0e1117"
@@ -47,7 +46,7 @@ DARK_RC = {
 # Data
 # --------------------------------------------------------------------------- #
 def load_portfolio(path: str | Path = DEFAULT_PORTFOLIO) -> pd.DataFrame:
-    """Load holdings and compute market value, weight and gain per position."""
+    """Load holdings from CSV (CLI only) and compute market value, weight and gain."""
     df = pd.read_csv(path)
     df["ticker"] = df["ticker"].str.strip().str.upper()
     df["market_value"] = df["shares"] * df["current_price"]
@@ -433,34 +432,10 @@ def run_streamlit():
 
     usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
 
-    # ---- Original portfolio (from data/portfolio.csv) ----
-    st.caption(f"Portfolio file: `{DEFAULT_PORTFOLIO}`")
-    if not DEFAULT_PORTFOLIO.exists():
-        st.error("data/portfolio.csv was not found. Create a folder named `data` next to app.py "
-                 "and put portfolio.csv inside it.")
-        st.stop()
-    try:
-        orig = load_portfolio()
-    except Exception as e:
-        st.error(f"portfolio.csv could not be read (is it empty or missing columns?): {e}")
-        st.stop()
-
-    st.subheader("Original portfolio (from your CSV)")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Market value (CSV prices)", f"${orig['market_value'].sum():,.0f}")
-    c2.metric("Total gain", f"${orig['gain'].sum():,.0f}")
-    c3.metric("Largest position", f"{orig['weight'].idxmax()} ({orig['weight'].max():.0%})")
-    st.dataframe(
-        orig[["company", "shares", "purchase_price", "current_price", "market_value", "gain_pct", "weight"]]
-        .style.format({"purchase_price": "${:,.2f}", "current_price": "${:,.2f}",
-                       "market_value": "${:,.0f}", "gain_pct": "{:.0%}", "weight": "{:.1%}"}),
-        width="stretch",
-    )
-
-    # ---- Build your portfolio ----
+    # ---- Build your portfolio (starts blank) ----
     st.subheader("Build your portfolio")
-    st.caption("Add a stock with its number of shares. Change shares in the table, or tick Remove on any stock, "
-               "including ones you just added. Each position is valued at the latest price.")
+    st.caption("Your portfolio starts empty. Add stocks by ticker with a number of shares. "
+               "Every position is valued at its live price, and all numbers below update automatically.")
     st.session_state.setdefault("added", {})
 
     def add_stock():
@@ -469,15 +444,25 @@ def run_streamlit():
         added_now = st.session_state["added"]
         if not re.fullmatch(r"[A-Z0-9.\-]{1,10}", t):
             st.session_state["add_msg"] = ("warning", "Enter a valid ticker, for example NVDA.")
-        elif t in orig.index:
-            st.session_state["add_msg"] = ("info", f"{t} is already in your portfolio. Change its shares in the table below.")
         elif t in added_now:
-            st.session_state["add_msg"] = ("info", f"{t} is already added. Change its shares or untick Remove in the table below.")
+            st.session_state["add_msg"] = ("info", f"{t} is already in your portfolio. Change its shares in the table below.")
         else:
             added_now[t] = qty
             st.session_state["new_ticker"] = ""
 
+    def add_popular():
+        qty = float(st.session_state.get("new_qty", 10.0))
+        for t in st.session_state.get("pop_pick", []):
+            st.session_state["added"].setdefault(t, qty)
+        st.session_state["pop_pick"] = []
+
+    def remove_stock(t):
+        st.session_state["added"].pop(t, None)
+        st.session_state.pop(f"sh_{t}", None)
+
     def clear_added():
+        for t in list(st.session_state["added"]):
+            st.session_state.pop(f"sh_{t}", None)
         st.session_state["added"] = {}
 
     a1, a2, a3, a4 = st.columns([1.2, 1.2, 1, 3], vertical_alignment="bottom")
@@ -485,10 +470,20 @@ def run_streamlit():
     a2.number_input("Shares", min_value=1.0, value=10.0, step=1.0, format="%g", key="new_qty")
     a3.button("Add stock", on_click=add_stock, key="add_btn")
     if st.session_state["added"]:
-        a4.button("Clear added stocks", on_click=clear_added, key="clear_btn")
+        a4.button("Clear all stocks", on_click=clear_added, key="clear_btn")
+
+    p1, p2, _ = st.columns([3, 1, 2], vertical_alignment="bottom")
+    p1.multiselect("Or quick-pick popular stocks (added with the number of shares above)",
+                   POPULAR_TICKERS, key="pop_pick")
+    p2.button("Add selected", on_click=add_popular, key="add_pop_btn")
+
     msg = st.session_state.pop("add_msg", None)
     if msg:
         getattr(st, msg[0])(msg[1])
+
+    if not st.session_state["added"]:
+        st.info("Your portfolio is empty. Add at least 2 stocks above to see live values and the MPT analysis.")
+        st.stop()
 
     @st.cache_data(show_spinner=False, ttl=3600)
     def get_prices(tickers: tuple, yrs: int) -> pd.DataFrame:
@@ -496,7 +491,7 @@ def run_streamlit():
 
     try:
         with st.spinner("Downloading price history from Yahoo Finance (can take up to a minute)..."):
-            prices = get_prices(tuple(list(orig.index) + list(st.session_state["added"])), years)
+            prices = get_prices(tuple(st.session_state["added"]), years)
     except Exception as e:
         st.error("Price download failed, so the latest prices and MPT results can't be calculated.")
         st.exception(e)
@@ -507,19 +502,19 @@ def run_streamlit():
     bad = [t for t in st.session_state["added"] if t not in prices.columns]
     for t in bad:
         st.session_state["added"].pop(t, None)
+        st.session_state.pop(f"sh_{t}", None)
     if bad:
         st.warning(f"No price data found for: {', '.join(bad)}. They were not added.")
-    gone = [t for t in orig.index if t not in prices.columns]
-    if gone:
-        st.error(f"No price data came back for your holdings: {', '.join(gone)}. Try Rerun.")
+    if not st.session_state["added"]:
+        st.info("No valid stocks left. Add a valid ticker above.")
         st.stop()
 
     added = dict(st.session_state["added"])
-    all_t = list(orig.index) + list(added)
+    all_t = list(added)
     prices_ff = prices.ffill()
     latest = prices_ff.iloc[-1]
 
-    # Live quotes (fall back to last close, then to the CSV price)
+    # Live quotes (fall back to the last close if a live quote isn't available)
     live = get_live_prices(tuple(all_t)) if live_on else {}
     live_time = datetime.now()
 
@@ -527,29 +522,28 @@ def run_streamlit():
         v = live.get(t)
         if v is None:
             v = latest.get(t)
-        return float(v) if v is not None and pd.notna(v) else float(orig.at[t, "current_price"])
+        return float(v)
 
     price = pd.Series({t: px(t) for t in all_t})
-    company = pd.Series({t: orig.at[t, "company"] if t in orig.index else t for t in all_t})
-    purchase = pd.Series({t: orig.at[t, "purchase_price"] if t in orig.index else px(t) for t in all_t})
+    company = pd.Series({t: t for t in all_t})
+    purchase = price.copy()  # no cost basis for a blank portfolio
 
     # ---- Compact table: one row per stock ----
-    widths = [2.4, 1.3, 1.5, 1.5, 0.9]
-    shares, removed = {}, {}
+    widths = [1.6, 1.3, 1.5, 1.6, 0.9]
+    shares = {}
     with st.columns([3, 2])[0]:
-        for col, name in zip(st.columns(widths), ["Stock", "Latest price", "Shares", "Value", "Remove"]):
+        for col, name in zip(st.columns(widths), ["Stock", "Live price", "Shares", "Value", "Remove"]):
             col.markdown(f"**{name}**")
         for t in all_t:
             r = st.columns(widths, vertical_alignment="center")
-            seed = float(orig.at[t, "shares"]) if t in orig.index else float(added[t])
-            r[0].markdown(f"**{t}** {'(new)' if t in added else company[t]}")
+            r[0].markdown(f"**{t}**")
             r[1].markdown(f"${price[t]:,.2f}")
-            shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=seed, step=1.0, format="%g",
-                                          key=f"sh_{t}", label_visibility="collapsed")
-            removed[t] = r[4].checkbox(f"Remove {t}", key=f"rm_{t}", label_visibility="collapsed")
-            r[3].markdown("removed" if removed[t] else f"${shares[t] * price[t]:,.2f}")
+            shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=float(added[t]), step=1.0,
+                                          format="%g", key=f"sh_{t}", label_visibility="collapsed")
+            r[3].markdown(f"${shares[t] * price[t]:,.2f}")
+            r[4].button("✕", key=f"rm_{t}", on_click=remove_stock, args=(t,), help=f"Remove {t}")
 
-        active = [t for t in all_t if not removed[t] and shares[t] > 0]
+        active = [t for t in all_t if shares[t] > 0]
         total_shares = sum(shares[t] for t in active)
         total = sum(shares[t] * price[t] for t in active)
         tr = st.columns(widths)
@@ -557,13 +551,7 @@ def run_streamlit():
         tr[2].markdown(f"**{total_shares:,.2f}**")
         tr[3].markdown(f"**${total:,.2f}**")
 
-    o_price = pd.Series({t: px(t) for t in orig.index})
-    o_value = orig["shares"] * o_price
-    o_total = float(o_value.sum())
-    o_w = o_value / o_total
-
-    st.metric("Total portfolio value (latest prices)", f"${total:,.2f}",
-              f"{usd(total - o_total)} vs original at latest prices (${o_total:,.0f})")
+    st.metric("Total portfolio value (live prices)", f"${total:,.2f}")
     if live:
         st.caption(f"🟢 Live prices as of {live_time:%H:%M:%S} ({len(live)}/{len(all_t)} tickers live, "
                    f"refreshing every {live_secs}s). Others fall back to the last close.")
@@ -571,9 +559,6 @@ def run_streamlit():
         st.caption(f"Latest prices are the last close on {prices_ff.index[-1]:%d %b %Y}.")
 
     n = len(active)
-    if n == 0:
-        st.error("No stocks left. Untick Remove on a stock or give one some shares.")
-        st.stop()
     if n < 2:
         st.error("Keep at least 2 stocks with shares above zero. MPT needs more than one asset.")
         st.stop()
@@ -582,14 +567,13 @@ def run_streamlit():
                  "Raise 'Max weight per stock' in the sidebar or add more stocks.")
         st.stop()
 
-    universe = list(orig.index) + [t for t in active if t not in orig.index]
-    returns = prices_to_returns(prices, universe)
+    returns = prices_to_returns(prices, active)
     if len(returns) < 60:
         st.error("Not enough overlapping price history for these stocks. Try removing the newest one.")
         st.stop()
     span = (returns.index[-1] - returns.index[0]).days / 365.25
     st.caption(f"Analysis window: {returns.index[0]:%d %b %Y} to {returns.index[-1]:%d %b %Y} "
-               f"({span:.1f} years), the same for the original and your portfolio.")
+               f"({span:.1f} years).")
     if span < years - 0.5:
         st.warning(f"The window is shorter than the {years} years you chose because one of the stocks "
                    "has a shorter price history.")
@@ -597,8 +581,6 @@ def run_streamlit():
     sh = pd.Series(shares)
     mod = holdings_from_shares(sh[active], price[active], company[active], purchase[active])
     weights = mod["weight"]
-    mu_o, cov_o = annual_stats(returns[list(orig.index)])
-    o_ret, o_vol, o_sh = portfolio_perf(o_w.values, mu_o, cov_o, rf)
 
     try:
         with st.spinner("Running optimisation..."):
@@ -614,49 +596,29 @@ def run_streamlit():
     tab_mpt, tab_var, tab_factor, tab_egarch = st.tabs(["MPT analysis", "VaR: Marginal, Component, Incremental", "Factor-based construction", "EGARCH volatility"])
 
     with tab_mpt:
-        st.subheader("Original vs your portfolio")
+        st.subheader("Your portfolio")
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Total value", usd(total), f"{usd(total - o_total)} vs original")
-        m2.metric("Expected return", f"{y_ret:.1%}", f"{(y_ret - o_ret) * 100:+.1f} pp vs original")
-        m3.metric("Volatility", f"{y_vol:.1%}", f"{(y_vol - o_vol) * 100:+.1f} pp vs original", delta_color="inverse")
-        m4.metric("Sharpe ratio", f"{y_sh:.2f}", f"{y_sh - o_sh:+.2f} vs original")
-        m5.metric("Stocks", f"{n}", f"{n - len(orig):+d} vs original")
-        cmp = pd.DataFrame({"Return": [o_ret, y_ret], "Volatility": [o_vol, y_vol], "Sharpe": [o_sh, y_sh]},
-                           index=["Original portfolio", "Your portfolio"])
-        st.dataframe(cmp.style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
-                     width="stretch")
+        m1.metric("Total value", usd(total))
+        m2.metric("Expected return", f"{y_ret:.1%}")
+        m3.metric("Volatility", f"{y_vol:.1%}")
+        m4.metric("Sharpe ratio", f"{y_sh:.2f}")
+        m5.metric("Stocks", f"{n}")
 
-        st.subheader("What changed")
-        rows = []
-        for t in all_t:
-            in_o, in_n = t in orig.index, t in active
-            if not in_o and not in_n:
-                continue
-            rows.append({
-                "Ticker": t,
-                "Status": "Added" if not in_o else ("Kept" if in_n else "Removed"),
-                "Original shares": float(orig.at[t, "shares"]) if in_o else 0.0,
-                "New shares": float(shares[t]) if in_n else 0.0,
-                "Original value ($)": float(o_value[t]) if in_o else 0.0,
-                "New value ($)": float(mod.at[t, "market_value"]) if in_n else 0.0,
-                "Original weight": float(o_w[t]) if in_o else 0.0,
-                "New weight": float(weights[t]) if in_n else 0.0,
-            })
-        chg = pd.DataFrame(rows).set_index("Ticker")
-        chg["Weight change"] = chg["New weight"] - chg["Original weight"]
-        st.dataframe(
-            chg.style.format({"Original shares": "{:,.2f}", "New shares": "{:,.2f}", "Original value ($)": usd,
-                              "New value ($)": usd, "Original weight": "{:.1%}", "New weight": "{:.1%}",
-                              "Weight change": "{:+.1%}"}),
-            width="stretch",
-        )
+        st.subheader("Holdings at live prices")
+        hold = pd.DataFrame({
+            "Shares": sh[active], "Live price ($)": price[active],
+            "Value ($)": mod["market_value"], "Weight": weights,
+        })
+        hold.index.name = "Ticker"
+        st.dataframe(hold.style.format({"Shares": "{:,.2f}", "Live price ($)": "${:,.2f}",
+                                        "Value ($)": usd, "Weight": "{:.1%}"}), width="stretch")
 
-        st.subheader("Optimised portfolios for your stocks")
+        st.subheader("Your portfolio vs optimised portfolios")
         st.dataframe(res["summary"].style.format({"Return": "{:.1%}", "Volatility": "{:.1%}", "Sharpe": "{:.2f}"}),
                      width="stretch")
         left, right = st.columns([3, 2])
         with left:
-            st.pyplot(plot_results(res, extra={"Original portfolio": (o_vol, o_ret)}))
+            st.pyplot(plot_results(res))
         with right:
             st.markdown(f"**Weights and suggested rebalance (value ${total:,.0f})**")
             fmt = {c: "{:.1%}" for c in res["weights"].columns if not c.startswith("Rebalance")}
@@ -669,8 +631,8 @@ def run_streamlit():
         st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
 
     with tab_var:
-        st.caption("Parametric (variance-covariance) Value at Risk in dollars, for the same stocks, shares and "
-                   "latest prices as above. Assumes normally distributed returns with zero mean.")
+        st.caption("Parametric (variance-covariance) Value at Risk in dollars, for your stocks, shares and "
+                   "live prices. Assumes normally distributed returns with zero mean.")
         v1, v2, _ = st.columns([1.2, 1.2, 4])
         conf = v1.selectbox("Confidence level", [0.90, 0.95, 0.99], index=1,
                             format_func=lambda c: f"{c:.0%}", key="var_conf")
@@ -678,19 +640,14 @@ def run_streamlit():
 
         val_now = pd.Series({t: shares[t] * price[t] for t in active})
         vr = var_analysis(returns[active], val_now, conf, horizon)
-        vr_o = var_analysis(returns[list(orig.index)], o_value, conf, horizon)
-        delta = vr["portfolio_var"] - vr_o["portfolio_var"]
 
-        k1, k2, k3, k4, k5 = st.columns(5)
+        k1, k2, k3, k4 = st.columns(4)
         k1.metric(f"Portfolio VaR ({conf:.0%}, {horizon}d)", usd(vr["portfolio_var"]))
         k2.metric("VaR as % of value", f"{vr['portfolio_var'] / total:.2%}")
-        k3.metric("Original portfolio VaR", usd(vr_o["portfolio_var"]))
-        k4.metric("Incremental VaR of your changes", f"{'+' if delta >= 0 else '-'}${abs(delta):,.0f}",
-                  f"{delta / vr_o['portfolio_var']:+.1%} vs original", delta_color="inverse")
-        k5.metric("Diversification benefit", usd(vr["diversification_benefit"]))
+        k3.metric("Sum of standalone VaRs", usd(vr["standalone_sum"]))
+        k4.metric("Diversification benefit", usd(vr["diversification_benefit"]))
 
         tbl = vr["table"].copy()
-        tbl.insert(0, "Status", ["Added" if t not in orig.index else "Kept" for t in tbl.index])
         tbl.index.name = "Ticker"
         st.dataframe(
             tbl.style.format({"Value ($)": usd, "Weight": "{:.1%}", "Marginal VaR (per $1,000)": "${:,.2f}",
