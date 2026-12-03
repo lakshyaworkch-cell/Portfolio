@@ -1,21 +1,26 @@
 """
 Modern Portfolio Theory (MPT) analysis.
 
-The Streamlit page starts with a BLANK portfolio. The user adds their own stocks and
-share counts, every position is valued at a LIVE price (Yahoo Finance quotes,
-auto-refreshing), and all calculations (value, weights, MPT metrics, rebalance amounts,
-VaR) recalculate from those live prices.
+The Streamlit page starts with a BLANK portfolio. The user searches the full list of
+US-listed stocks (NASDAQ, NYSE, NYSE American) and adds them with a share count.
+Every position is valued at a LIVE price (Yahoo Finance quotes, auto-refreshing), and all
+calculations (value, weights, MPT metrics, rebalance amounts, VaR) recalculate from them.
+
+The stock list comes from the official Nasdaq Trader symbol directory (refreshed daily) and
+is cached to data/us_tickers.csv so the app still works if the site is briefly unreachable.
 
 The command-line version (python app.py) still reads holdings from data/portfolio.csv.
 
 Usage:
-    streamlit run app.py        # blank portfolio, live prices (Streamlit >= 1.37)
+    streamlit run app.py        # blank portfolio, full US universe, live prices (Streamlit >= 1.37)
     python app.py               # CLI using data/portfolio.csv
     python app.py --years 5 --rf 0.04 --max-weight 0.30 --save
 """
 from __future__ import annotations
 
 import argparse
+import io
+import re
 from pathlib import Path
 
 import numpy as np
@@ -25,8 +30,16 @@ from scipy.optimize import minimize
 TRADING_DAYS = 252
 DEFAULT_PORTFOLIO = Path(__file__).parent / "data" / "portfolio.csv"
 
-POPULAR_TICKERS = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "JPM", "V", "JNJ",
-                   "WMT", "XOM", "KO", "DIS", "NFLX", "AMD", "BRK-B", "PG", "UNH", "HD"]
+# --- US stock universe (official Nasdaq Trader symbol directory) ---
+NASDAQ_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+OTHER_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+UNIVERSE_CACHE = Path(__file__).parent / "data" / "us_tickers.csv"
+EXCHANGE_NAMES = {"N": "NYSE", "A": "NYSE American", "P": "NYSE Arca", "Z": "Cboe BZX", "V": "IEX"}
+_NOT_COMMON = re.compile(r"\b(warrants?|rights?|units?|preferred|notes?|debentures?|depositary)\b", re.I)
+
+# Short fallback list, only used if the symbol directory can't be downloaded and nothing is cached
+FALLBACK_TICKERS = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "JPM", "V", "JNJ",
+                    "WMT", "XOM", "KO", "DIS", "NFLX", "AMD", "BRK-B", "PG", "UNH", "HD"]
 
 # Dark theme palette
 BG = "#0e1117"
@@ -45,6 +58,55 @@ DARK_RC = {
 # --------------------------------------------------------------------------- #
 # Data
 # --------------------------------------------------------------------------- #
+def _read_symdir(url: str) -> pd.DataFrame:
+    """Download one pipe-delimited Nasdaq Trader symbol file."""
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        text = r.read().decode("utf-8", "ignore")
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("File Creation Time")]
+    return pd.read_csv(io.StringIO("\n".join(lines)), sep="|", dtype=str)
+
+
+def load_us_universe() -> tuple[pd.DataFrame, str]:
+    """All US-listed securities with columns ticker, name, exchange, etf.
+
+    Tries the live Nasdaq Trader directory, then the local cache, then a short built-in list.
+    Returns (dataframe, source_description).
+    """
+    try:
+        nq, ot = _read_symdir(NASDAQ_URL), _read_symdir(OTHER_URL)
+        a = pd.DataFrame({"ticker": nq["Symbol"], "name": nq["Security Name"], "exchange": "NASDAQ",
+                          "etf": nq["ETF"], "test": nq["Test Issue"]})
+        b = pd.DataFrame({"ticker": ot["ACT Symbol"], "name": ot["Security Name"],
+                          "exchange": ot["Exchange"].map(EXCHANGE_NAMES).fillna("Other"),
+                          "etf": ot["ETF"], "test": ot["Test Issue"]})
+        df = pd.concat([a, b], ignore_index=True)
+        df = df.dropna(subset=["ticker"])
+        df["ticker"] = df["ticker"].str.strip().str.upper()
+        df = df[(df["test"] != "Y") & ~df["ticker"].str.contains(r"[$^]", regex=True)]
+        df["ticker"] = df["ticker"].str.replace(".", "-", regex=False)   # Yahoo style: BRK.B -> BRK-B
+        df["name"] = df["name"].fillna("").str.split(" - ").str[0].str.strip()
+        df = df[~df["name"].str.contains(_NOT_COMMON)]
+        df = df.drop_duplicates("ticker")[["ticker", "name", "exchange", "etf"]].reset_index(drop=True)
+        try:
+            UNIVERSE_CACHE.parent.mkdir(exist_ok=True)
+            df.to_csv(UNIVERSE_CACHE, index=False)
+        except Exception:
+            pass
+        return df, "Nasdaq Trader symbol directory (live download)"
+    except Exception:
+        if UNIVERSE_CACHE.exists():
+            try:
+                return pd.read_csv(UNIVERSE_CACHE, dtype=str).fillna(""), "local cache data/us_tickers.csv"
+            except Exception:
+                pass
+        df = pd.DataFrame({"ticker": FALLBACK_TICKERS, "name": FALLBACK_TICKERS,
+                           "exchange": "NASDAQ/NYSE", "etf": "N"})
+        return df, "short built-in list (could not reach nasdaqtrader.com)"
+
+
 def load_portfolio(path: str | Path = DEFAULT_PORTFOLIO) -> pd.DataFrame:
     """Load holdings from CSV (CLI only) and compute market value, weight and gain."""
     df = pd.read_csv(path)
@@ -381,7 +443,6 @@ def main():
 # Streamlit page (used automatically when run with `streamlit run app.py`)
 # --------------------------------------------------------------------------- #
 def run_streamlit():
-    import re
     from concurrent.futures import ThreadPoolExecutor
     from datetime import datetime
 
@@ -421,6 +482,10 @@ def run_streamlit():
 
         _tick()
 
+    @st.cache_data(show_spinner="Loading the US stock list (NASDAQ + NYSE)...", ttl=86400)
+    def get_universe():
+        return load_us_universe()
+
     st.sidebar.header("Settings")
     years = st.sidebar.slider("Years of history", 1, 10, 5)
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
@@ -432,29 +497,46 @@ def run_streamlit():
 
     usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
 
+    # ---- Stock universe ----
+    uni_all, uni_src = get_universe()
+    names = uni_all.set_index("ticker")["name"].to_dict()
+
     # ---- Build your portfolio (starts blank) ----
     st.subheader("Build your portfolio")
-    st.caption("Your portfolio starts empty. Add stocks by ticker with a number of shares. "
+    st.caption("Your portfolio starts empty. Search any US-listed stock, choose a number of shares and add it. "
                "Every position is valued at its live price, and all numbers below update automatically.")
     st.session_state.setdefault("added", {})
 
-    def add_stock():
-        t = st.session_state.get("new_ticker", "").strip().upper()
+    f1, f2, _ = st.columns([2, 1.2, 2.5], vertical_alignment="bottom")
+    ex_options = sorted(uni_all["exchange"].unique())
+    ex_default = [e for e in ["NASDAQ", "NYSE"] if e in ex_options] or ex_options
+    exch = f1.multiselect("Exchanges", ex_options, default=ex_default, key="exch_filter")
+    incl_etf = f2.checkbox("Include ETFs", value=False, key="incl_etf")
+    uni = uni_all[uni_all["exchange"].isin(exch)]
+    if not incl_etf:
+        uni = uni[uni["etf"] != "Y"]
+    uni = uni.sort_values("ticker")
+    options = uni["ticker"].tolist()
+    labels = {t: f"{t}: {n} ({e})" for t, n, e in zip(uni["ticker"], uni["name"], uni["exchange"])}
+    st.caption(f"{len(options):,} US-listed stocks available. Source: {uni_src}. "
+               "Click the box below and type a ticker or company name to search.")
+
+    def add_picked():
         qty = float(st.session_state.get("new_qty", 10.0))
-        added_now = st.session_state["added"]
-        if not re.fullmatch(r"[A-Z0-9.\-]{1,10}", t):
+        for t in st.session_state.get("pick_tickers", []):
+            st.session_state["added"].setdefault(t, qty)
+        st.session_state["pick_tickers"] = []
+
+    def add_custom():
+        t = st.session_state.get("new_ticker", "").strip().upper().replace(".", "-")
+        qty = float(st.session_state.get("new_qty", 10.0))
+        if not re.fullmatch(r"[A-Z0-9\-]{1,10}", t):
             st.session_state["add_msg"] = ("warning", "Enter a valid ticker, for example NVDA.")
-        elif t in added_now:
+        elif t in st.session_state["added"]:
             st.session_state["add_msg"] = ("info", f"{t} is already in your portfolio. Change its shares in the table below.")
         else:
-            added_now[t] = qty
+            st.session_state["added"][t] = qty
             st.session_state["new_ticker"] = ""
-
-    def add_popular():
-        qty = float(st.session_state.get("new_qty", 10.0))
-        for t in st.session_state.get("pop_pick", []):
-            st.session_state["added"].setdefault(t, qty)
-        st.session_state["pop_pick"] = []
 
     def remove_stock(t):
         st.session_state["added"].pop(t, None)
@@ -465,17 +547,17 @@ def run_streamlit():
             st.session_state.pop(f"sh_{t}", None)
         st.session_state["added"] = {}
 
-    a1, a2, a3, a4 = st.columns([1.2, 1.2, 1, 3], vertical_alignment="bottom")
-    a1.text_input("Ticker", key="new_ticker", placeholder="e.g. NVDA", max_chars=10)
-    a2.number_input("Shares", min_value=1.0, value=10.0, step=1.0, format="%g", key="new_qty")
-    a3.button("Add stock", on_click=add_stock, key="add_btn")
-    if st.session_state["added"]:
-        a4.button("Clear all stocks", on_click=clear_added, key="clear_btn")
+    b1, b2, b3 = st.columns([4, 1.2, 1], vertical_alignment="bottom")
+    b1.multiselect("Search and select stocks", options, key="pick_tickers",
+                   format_func=lambda t: labels.get(t, t), placeholder="Type a ticker or company name, e.g. NVDA or Apple")
+    b2.number_input("Shares (each)", min_value=1.0, value=10.0, step=1.0, format="%g", key="new_qty")
+    b3.button("Add selected", on_click=add_picked, key="add_pick_btn", type="primary")
 
-    p1, p2, _ = st.columns([3, 1, 2], vertical_alignment="bottom")
-    p1.multiselect("Or quick-pick popular stocks (added with the number of shares above)",
-                   POPULAR_TICKERS, key="pop_pick")
-    p2.button("Add selected", on_click=add_popular, key="add_pop_btn")
+    c1, c2, c3, c4 = st.columns([1.5, 1, 1.2, 3], vertical_alignment="bottom")
+    c1.text_input("Or type any ticker not in the list", key="new_ticker", placeholder="e.g. BRK-B", max_chars=10)
+    c2.button("Add ticker", on_click=add_custom, key="add_btn")
+    if st.session_state["added"]:
+        c3.button("Clear all stocks", on_click=clear_added, key="clear_btn")
 
     msg = st.session_state.pop("add_msg", None)
     if msg:
@@ -525,18 +607,18 @@ def run_streamlit():
         return float(v)
 
     price = pd.Series({t: px(t) for t in all_t})
-    company = pd.Series({t: t for t in all_t})
+    company = pd.Series({t: names.get(t) or t for t in all_t})
     purchase = price.copy()  # no cost basis for a blank portfolio
 
     # ---- Compact table: one row per stock ----
-    widths = [1.6, 1.3, 1.5, 1.6, 0.9]
+    widths = [2.6, 1.3, 1.5, 1.6, 0.9]
     shares = {}
     with st.columns([3, 2])[0]:
         for col, name in zip(st.columns(widths), ["Stock", "Live price", "Shares", "Value", "Remove"]):
             col.markdown(f"**{name}**")
         for t in all_t:
             r = st.columns(widths, vertical_alignment="center")
-            r[0].markdown(f"**{t}**")
+            r[0].markdown(f"**{t}** {company[t] if company[t] != t else ''}")
             r[1].markdown(f"${price[t]:,.2f}")
             shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=float(added[t]), step=1.0,
                                           format="%g", key=f"sh_{t}", label_visibility="collapsed")
@@ -606,7 +688,7 @@ def run_streamlit():
 
         st.subheader("Holdings at live prices")
         hold = pd.DataFrame({
-            "Shares": sh[active], "Live price ($)": price[active],
+            "Company": company[active], "Shares": sh[active], "Live price ($)": price[active],
             "Value ($)": mod["market_value"], "Weight": weights,
         })
         hold.index.name = "Ticker"
@@ -844,8 +926,8 @@ def run_streamlit():
             fitted_results = {}
             failures = {}
             progress = st.progress(0.0)
-            names = list(egarch_series)
-            for i, name in enumerate(names):
+            names_list = list(egarch_series)
+            for i, name in enumerate(names_list):
                 try:
                     fitted_results[name] = fit_egarch(
                         egarch_series[name],
@@ -855,7 +937,7 @@ def run_streamlit():
                     )
                 except Exception as e:
                     failures[name] = str(e)
-                progress.progress((i + 1) / max(len(names), 1))
+                progress.progress((i + 1) / max(len(names_list), 1))
 
             st.session_state["egarch_results"] = fitted_results
             st.session_state["egarch_failures"] = failures
