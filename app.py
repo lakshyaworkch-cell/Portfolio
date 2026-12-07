@@ -69,7 +69,8 @@ div[data-testid="stMetric"] {
 div[data-testid="stMetricValue"] {font-size: 1.5rem;}
 div[data-testid="stNumberInput"] input {text-align: right;}
 .cell {display: flex; align-items: center; min-height: 40px; font-size: 0.95rem;
-       white-space: nowrap; overflow: hidden;}
+       white-space: nowrap;}
+.cell.left {overflow: hidden;}
 .cell.right {justify-content: flex-end; text-align: right;}
 .cell.head {font-weight: 600; font-size: 0.75rem; text-transform: uppercase;
             letter-spacing: 0.05em; opacity: 0.65; min-height: 28px;}
@@ -508,11 +509,33 @@ def run_streamlit():
     def remove_stock(t):
         st.session_state["added"].pop(t, None)
         st.session_state.pop(f"sh_{t}", None)
+        st.session_state.pop(f"wt_{t}", None)
 
     def clear_added():
         for t in list(st.session_state["added"]):
             st.session_state.pop(f"sh_{t}", None)
+            st.session_state.pop(f"wt_{t}", None)
         st.session_state["added"] = {}
+
+    def set_target_weight(t):
+        """Resize shares so stock t reaches the typed weight. Other stocks scale
+        proportionally, so the total portfolio value stays the same."""
+        px_map = st.session_state.get("_px", {})
+        added_ = st.session_state["added"]
+        keys = [k for k in added_ if k in px_map]
+        vals = {k: float(st.session_state.get(f"sh_{k}", added_[k])) * px_map[k] for k in keys}
+        V = sum(vals.values())
+        if t not in vals or V <= 0:
+            return
+        others = V - vals[t]
+        if others <= 0:          # nothing else to trade off against
+            return
+        target = float(st.session_state.get(f"wt_{t}", 0.0)) / 100
+        for k in keys:
+            new_val = target * V if k == t else vals[k] * (V - target * V) / others
+            s = round(new_val / px_map[k], 4)
+            st.session_state[f"sh_{k}"] = s
+            added_[k] = s
 
     # ---- Add stocks card ----
     with st.container(border=True):
@@ -571,6 +594,7 @@ def run_streamlit():
     for t in bad:
         st.session_state["added"].pop(t, None)
         st.session_state.pop(f"sh_{t}", None)
+        st.session_state.pop(f"wt_{t}", None)
     if bad:
         st.warning(f"No price data found for: {', '.join(bad)}. They were not added.")
     if not st.session_state["added"]:
@@ -621,66 +645,70 @@ def run_streamlit():
     company = pd.Series({t: names.get(t) or t for t in all_t})
     purchase = price.copy()  # no cost basis for a blank portfolio
 
-    # ---- Holdings card: aligned table (left) + key figures (right) ----
-    widths = [3.0, 1.2, 1.3, 1.5, 1.0, 0.6]
+    # ---- Holdings: summary figures on top, full-width table below ----
+    widths = [2.6, 1.3, 1.4, 1.9, 1.5, 0.5]
     shares, weight_slots = {}, {}
-    tbl_col, kpi_col = st.columns([3.2, 1.2])
+    for t in all_t:
+        st.session_state.setdefault(f"sh_{t}", float(added[t]))
+    st.session_state["_px"] = price.to_dict()     # used by set_target_weight
 
-    with tbl_col:
-        with st.container(border=True):
-            h1, h2 = st.columns([4, 1], vertical_alignment="center")
-            h1.markdown("**Your holdings**")
-            h2.button("Clear all", on_click=clear_added, key="clear_btn", width="stretch")
+    k1, k2, k3 = st.columns([1, 1, 2])           # filled in after the totals are known
 
-            head = st.columns(widths, vertical_alignment="center")
-            for col, (name, al) in zip(head, [("Stock", "left"), ("Price snapshot", "right"), ("Shares", "right"),
-                                              ("Value", "right"), ("Weight", "right"), ("", "left")]):
-                cell(col, name, al, head=True)
+    with st.container(border=True):
+        h1, h2 = st.columns([5, 1], vertical_alignment="center")
+        h1.markdown("**Your holdings**")
+        h2.button("Clear all", on_click=clear_added, key="clear_btn", width="stretch")
 
-            for t in all_t:
-                r = st.columns(widths, vertical_alignment="center")
-                nm = company[t] if company[t] != t else ""
-                cell(r[0], f"<span style='font-weight:600'>{html.escape(t)}</span>"
-                           f"<span class='sub'>{html.escape(nm)}</span>")
-                cell(r[1], money(price[t]), "right")
-                shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, value=float(added[t]), step=1.0,
-                                              format="%g", key=f"sh_{t}", label_visibility="collapsed")
-                cell(r[3], money(shares[t] * price[t]), "right")
-                weight_slots[t] = r[4].empty()
-                r[5].button("✕", key=f"rm_{t}", on_click=remove_stock, args=(t,), help=f"Remove {t}",
-                            type="tertiary")
+        head = st.columns(widths, vertical_alignment="center")
+        for col, (name, al) in zip(head, [("Stock", "left"), ("Price snapshot", "right"), ("Shares", "right"),
+                                          ("Value", "right"), ("Weight %", "right"), ("", "left")]):
+            cell(col, name, al, head=True)
 
-            active = [t for t in all_t if shares[t] > 0]
-            total_shares = sum(shares[t] for t in active)
-            total = sum(shares[t] * price[t] for t in active)
+        for t in all_t:
+            r = st.columns(widths, vertical_alignment="center")
+            nm = company[t] if company[t] != t else ""
+            cell(r[0], f"<span style='font-weight:600'>{html.escape(t)}</span>"
+                       f"<span class='sub'>{html.escape(nm)}</span>")
+            cell(r[1], money(price[t]), "right")
+            shares[t] = r[2].number_input(f"Shares of {t}", min_value=0.0, step=1.0,
+                                          format="%g", key=f"sh_{t}", label_visibility="collapsed")
+            cell(r[3], money(shares[t] * price[t]), "right")
+            weight_slots[t] = r[4].empty()
+            r[5].button("✕", key=f"rm_{t}", on_click=remove_stock, args=(t,), help=f"Remove {t}",
+                        type="tertiary")
 
-            for t in all_t:
-                w = (shares[t] * price[t] / total) if total > 0 else 0.0
-                cell(weight_slots[t], f"{w:.1%}", "right")
+        active = [t for t in all_t if shares[t] > 0]
+        total_shares = sum(shares[t] for t in active)
+        total = sum(shares[t] * price[t] for t in active)
 
-            st.divider()
-            tr = st.columns(widths, vertical_alignment="center")
-            cell(tr[0], "Total", bold=True)
-            cell(tr[2], f"{total_shares:,.2f}", "right", bold=True)
-            cell(tr[3], money(total), "right", bold=True)
-            cell(tr[4], "100.0%" if total > 0 else "–", "right", bold=True)
+        for t in all_t:
+            w = (shares[t] * price[t] / total) if total > 0 else 0.0
+            st.session_state[f"wt_{t}"] = round(w * 100, 1)      # keep the box in sync with the shares
+            weight_slots[t].number_input(f"Target weight of {t} (%)", min_value=0.0, max_value=100.0,
+                                         step=1.0, format="%.1f", key=f"wt_{t}",
+                                         on_change=set_target_weight, args=(t,),
+                                         label_visibility="collapsed")
 
-    with kpi_col:
-        st.metric("Total value", f"${total:,.2f}")
-        st.metric("Stocks in portfolio", f"{len(active)}")
+        st.divider()
+        tr = st.columns(widths, vertical_alignment="center")
+        cell(tr[0], "Total", bold=True)
+        cell(tr[2], f"{total_shares:,.2f}", "right", bold=True)
+        cell(tr[3], money(total), "right", bold=True)
+        cell(tr[4], "100.0%" if total > 0 else "–", "right", bold=True)
+
+    k1.metric("Total value", f"${total:,.2f}")
+    k2.metric("Stocks in portfolio", f"{len(active)}")
+    with k3:
         snapshot_time = st.session_state.get("price_snapshot_time")
         if snapshot_time:
-            st.markdown(
-                f"<span class='pill'>Price snapshot · {snapshot_time:%d %b %Y %H:%M:%S}</span>",
-                unsafe_allow_html=True,
-            )
-            st.caption(
-                f"{len(live)}/{len(all_t)} tickers have a fetched quote. "
-                "Prices remain fixed until you click Refresh stock prices; missing quotes use the last close."
-            )
+            st.markdown(f"<span class='pill'>Price snapshot · {snapshot_time:%d %b %Y %H:%M:%S}</span>",
+                        unsafe_allow_html=True)
+            st.caption(f"{len(live)}/{len(all_t)} tickers have a fetched quote. "
+                       "Prices remain fixed until you click Refresh stock prices; missing quotes use the last close.")
         else:
             st.markdown("<span class='pill'>Historical closing prices</span>", unsafe_allow_html=True)
-            st.caption(f"Prices are the last close on {prices_ff.index[-1]:%d %b %Y}. Click Refresh stock prices to request quotes.")
+            st.caption(f"Prices are the last close on {prices_ff.index[-1]:%d %b %Y}. "
+                       "Click Refresh stock prices to request quotes.")
 
     n = len(active)
     if n < 2:
