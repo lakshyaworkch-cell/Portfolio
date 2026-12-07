@@ -14,7 +14,7 @@ The command-line version (python app.py) still reads holdings from data/portfoli
 Usage:
     streamlit run app.py        # blank portfolio, full US universe, live prices (Streamlit >= 1.50)
     python app.py               # CLI using data/portfolio.csv
-    python app.py --years 5 --rf 0.04 --max-weight 0.30 --save
+    python app.py --years 5 --rf 0.04 --max-weight 0.30 --min-weight 0.05 --save
 """
 from __future__ import annotations
 
@@ -26,10 +26,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
+from scipy.optimize import linprog, minimize
 
 TRADING_DAYS = 252
 DEFAULT_PORTFOLIO = Path(__file__).parent / "data" / "portfolio.csv"
+DEFAULT_MIN_WEIGHT = 0.05   # every stock in the optimised portfolios gets at least this share
 
 # --- US stock universe (official Nasdaq Trader symbol directory) ---
 NASDAQ_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
@@ -197,7 +198,21 @@ def portfolio_perf(w: np.ndarray, mu: pd.Series, cov: pd.DataFrame, rf: float):
     return ret, vol, sharpe
 
 
+def _bounds(n: int, min_weight: float, max_weight: float) -> list[tuple[float, float]]:
+    """Per-stock (min, max) weight bounds, with clear errors when they can't be met."""
+    if not 0 <= min_weight <= max_weight <= 1:
+        raise ValueError("Need 0 <= min weight <= max weight <= 1.")
+    if min_weight * n > 1 + 1e-9:
+        raise ValueError(f"A {min_weight:.0%} minimum weight is impossible with {n} stocks "
+                         f"(the most it can be is {1 / n:.1%}).")
+    if max_weight * n < 1 - 1e-9:
+        raise ValueError(f"A {max_weight:.0%} maximum weight is impossible with {n} stocks "
+                         f"(it must be at least {1 / n:.1%}).")
+    return [(min_weight, max_weight)] * n
+
+
 def _optimise(objective, n, bounds, constraints, w0=None):
+    # Equal weights satisfy any feasible (min, max) bounds, so they are a safe default start.
     w0 = np.repeat(1 / n, n) if w0 is None else w0
     res = minimize(
         objective, w0, method="SLSQP", bounds=bounds, constraints=constraints,
@@ -208,27 +223,33 @@ def _optimise(objective, n, bounds, constraints, w0=None):
     return res.x
 
 
-def min_variance(mu, cov, max_weight=1.0):
+def min_variance(mu, cov, max_weight=1.0, min_weight=0.0):
     n = len(mu)
     return _optimise(
-        lambda w: w @ cov.values @ w, n, [(0, max_weight)] * n,
+        lambda w: w @ cov.values @ w, n, _bounds(n, min_weight, max_weight),
         [{"type": "eq", "fun": lambda w: w.sum() - 1}],
     )
 
 
-def max_sharpe(mu, cov, rf, max_weight=1.0):
+def max_sharpe(mu, cov, rf, max_weight=1.0, min_weight=0.0):
     n = len(mu)
     return _optimise(
-        lambda w: -portfolio_perf(w, mu, cov, rf)[2], n, [(0, max_weight)] * n,
+        lambda w: -portfolio_perf(w, mu, cov, rf)[2], n, _bounds(n, min_weight, max_weight),
         [{"type": "eq", "fun": lambda w: w.sum() - 1}],
     )
 
 
-def efficient_frontier(mu, cov, max_weight=1.0, points=40) -> pd.DataFrame:
+def efficient_frontier(mu, cov, max_weight=1.0, min_weight=0.0, points=40) -> pd.DataFrame:
     n = len(mu)
-    w_min = min_variance(mu, cov, max_weight)
+    bounds = _bounds(n, min_weight, max_weight)
+    w_min = min_variance(mu, cov, max_weight, min_weight)
     lo = float(w_min @ mu.values)
-    hi = float(mu.max()) if max_weight >= 1 else lo + (mu.max() - lo) * 0.9
+
+    # Highest return reachable under the bounds (an LP). This replaces the old "0.9" heuristic,
+    # which is not valid once every stock must hold at least min_weight.
+    top = linprog(-mu.values, A_eq=np.ones((1, n)), b_eq=[1.0], bounds=bounds, method="highs")
+    hi = lo + (float(-top.fun) - lo) * 0.995 if top.success else float(mu.max())
+
     rows = []
     for target in np.linspace(lo, hi, points):
         cons = [
@@ -236,16 +257,18 @@ def efficient_frontier(mu, cov, max_weight=1.0, points=40) -> pd.DataFrame:
             {"type": "eq", "fun": lambda w, t=target: w @ mu.values - t},
         ]
         try:
-            w = _optimise(lambda w: w @ cov.values @ w, n, [(0, max_weight)] * n, cons, w_min)
+            w = _optimise(lambda w: w @ cov.values @ w, n, bounds, cons, w_min)
         except RuntimeError:
             continue
         rows.append({"return": target, "volatility": float(np.sqrt(w @ cov.values @ w))})
     return pd.DataFrame(rows)
 
 
-def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42) -> pd.DataFrame:
+def random_portfolios(mu, cov, rf, n_sims=10_000, seed=42, min_weight=0.0) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    w = rng.dirichlet(np.ones(len(mu)), n_sims)
+    # Every random portfolio holds at least min_weight of each stock, so the cloud
+    # matches the constrained frontier.
+    w = min_weight + (1 - len(mu) * min_weight) * rng.dirichlet(np.ones(len(mu)), n_sims)
     ret = w @ mu.values
     vol = np.sqrt(np.einsum("ij,jk,ik->i", w, cov.values, w))
     return pd.DataFrame({"return": ret, "volatility": vol, "sharpe": (ret - rf) / vol})
@@ -304,7 +327,7 @@ def var_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 0
 
 def run_analysis(
     portfolio_path=DEFAULT_PORTFOLIO, years=5, rf=0.04, max_weight=1.0, returns=None,
-    holdings=None, label="Current",
+    holdings=None, label="Current", min_weight=0.0,
 ) -> dict:
     if holdings is None:
         holdings = load_portfolio(portfolio_path)
@@ -314,8 +337,8 @@ def run_analysis(
     mu, cov = annual_stats(returns[tickers])
 
     w_cur = holdings["weight"].reindex(tickers).values
-    w_min = min_variance(mu, cov, max_weight)
-    w_sharpe = max_sharpe(mu, cov, rf, max_weight)
+    w_min = min_variance(mu, cov, max_weight, min_weight)
+    w_sharpe = max_sharpe(mu, cov, rf, max_weight, min_weight)
 
     summary = pd.DataFrame(
         {
@@ -340,10 +363,12 @@ def run_analysis(
         "corr": returns[tickers].corr(),
         "summary": summary,
         "weights": weights,
-        "frontier": efficient_frontier(mu, cov, max_weight, points=20),
-        "random": random_portfolios(mu, cov, rf),
+        "frontier": efficient_frontier(mu, cov, max_weight, min_weight, points=20),
+        "random": random_portfolios(mu, cov, rf, min_weight=min_weight),
         "rf": rf,
         "label": label,
+        "min_weight": min_weight,
+        "max_weight": max_weight,
     }
 
 
@@ -447,10 +472,12 @@ def main():
     p.add_argument("--years", type=int, default=5)
     p.add_argument("--rf", type=float, default=0.04, help="annual risk-free rate")
     p.add_argument("--max-weight", type=float, default=1.0, help="cap per stock, e.g. 0.30")
+    p.add_argument("--min-weight", type=float, default=DEFAULT_MIN_WEIGHT,
+                   help="floor per stock, e.g. 0.05 (use 0 to allow stocks to drop out)")
     p.add_argument("--save", action="store_true", help="save chart + CSVs to outputs/")
     a = p.parse_args()
 
-    res = run_analysis(a.portfolio, a.years, a.rf, a.max_weight)
+    res = run_analysis(a.portfolio, a.years, a.rf, a.max_weight, min_weight=a.min_weight)
     print("\n=== Portfolio comparison ===\n", format_summary(res["summary"]))
     print("\n=== Weights ===\n", format_weights(res["weights"]))
     print("\n=== Correlation ===\n", res["corr"].round(2))
@@ -515,6 +542,10 @@ def run_streamlit():
     years = st.sidebar.slider("Years of history", 1, 10, 5)
     rf = st.sidebar.number_input("Risk-free rate", 0.0, 0.15, 0.04, 0.005, format="%.3f")
     max_w = st.sidebar.slider("Max weight per stock", 0.10, 1.00, 0.30, 0.05)
+    min_pct = st.sidebar.slider("Min weight per stock (%)", 0, 20, int(DEFAULT_MIN_WEIGHT * 100), 1,
+                                help="Every stock in the optimised portfolios gets at least this share. "
+                                     "Set to 0 to let the optimiser drop stocks entirely.")
+    min_w = min_pct / 100
     st.sidebar.divider()
     st.sidebar.caption("Stock prices stay fixed until you request an update.")
     refresh_prices = st.sidebar.button("Refresh stock prices", type="primary")
@@ -726,6 +757,14 @@ def run_streamlit():
         st.error(f"With {n} stocks the max weight must be at least {1 / n:.0%}. "
                  "Raise 'Max weight per stock' in the sidebar or add more stocks.")
         st.stop()
+    if min_w > max_w:
+        st.error("Minimum weight can't be larger than maximum weight. "
+                 "Lower 'Min weight per stock' or raise 'Max weight per stock' in the sidebar.")
+        st.stop()
+    if min_w * n > 1:
+        st.error(f"With {n} stocks the minimum weight can be at most {1 / n:.0%}. "
+                 "Lower 'Min weight per stock' in the sidebar or remove a stock.")
+        st.stop()
 
     returns = prices_to_returns(prices, active)
     if len(returns) < 60:
@@ -744,8 +783,8 @@ def run_streamlit():
 
     try:
         with st.spinner("Running optimisation..."):
-            res = run_analysis(years=years, rf=rf, max_weight=max_w, returns=returns[active],
-                               holdings=mod, label="Your portfolio")
+            res = run_analysis(years=years, rf=rf, max_weight=max_w, min_weight=min_w,
+                               returns=returns[active], holdings=mod, label="Your portfolio")
     except Exception as e:
         st.error("The optimisation failed for this combination of stocks and settings.")
         st.exception(e)
@@ -763,6 +802,8 @@ def run_streamlit():
         m2.metric("Volatility", f"{y_vol:.1%}")
         m3.metric("Sharpe ratio", f"{y_sh:.2f}")
         m4.metric("Stocks", f"{n}")
+
+        st.caption(f"Optimised portfolios hold between {min_w:.0%} and {max_w:.0%} in each stock.")
 
         left, right = st.columns([3, 2])
         with left:
@@ -912,6 +953,9 @@ def run_streamlit():
                 target_exposures[factor] = col.number_input(factor, min_value=-1.0, max_value=1.0, value=defaults[factor], step=0.05, key=f"smart_target_{factor}")
         if st.button("Optimise factor portfolio", type="primary", key="run_factor_opt"):
             try:
+                # NOTE: the minimum-weight floor is not applied here yet. Add a `min_weight`
+                # argument to factor_based.construct_factor_portfolio first (see notes), then
+                # pass `min_weight=min_w` below.
                 factor_weights, target_factor_exposure, factor_stats = construct_factor_portfolio(
                     factor_asset_returns_total, factor_returns, betas, mode=factor_mode, max_weight=max_w,
                     risk_free_rate=rf, target_exposures=target_exposures,
