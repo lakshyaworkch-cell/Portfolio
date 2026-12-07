@@ -792,8 +792,8 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    tab_mpt, tab_var, tab_factor, tab_egarch = st.tabs(
-        ["MPT analysis", "VaR", "Factor-based construction", "EGARCH volatility"])
+    tab_mpt, tab_var, tab_stress, tab_factor, tab_egarch = st.tabs(
+        ["MPT analysis", "VaR", "Stress testing", "Factor-based construction", "EGARCH volatility"])
 
     # ------------------------------------------------------------------ MPT
     with tab_mpt:
@@ -869,6 +869,18 @@ def run_streamlit():
                     "VaR is the loss you would not expect to exceed at the chosen confidence over the horizon. "
                     "The normal-distribution assumption tends to understate the risk of extreme days."
                 )
+
+    # --------------------------------------------------------------- Stress
+    # Code lives in stress_test.py. Placed before the factor tab because that tab calls
+    # st.stop() on errors, which would otherwise hide this one.
+    with tab_stress:
+        from stress_test import render_stress_tab
+        render_stress_tab(
+            active=active, returns=returns[active], weights=res["weights"], total_value=total,
+            rf=rf, max_w=max_w, min_w=min_w, mu=res["mu"], cov=res["cov"],
+            max_sharpe_fn=max_sharpe, label="Your portfolio",
+            factor_weights=(st.session_state.get("factor_result") or {}).get("weights"),
+        )
 
     # --------------------------------------------------------------- Factor
     with tab_factor:
