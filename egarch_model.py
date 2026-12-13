@@ -88,7 +88,19 @@ def fit_egarch(
     conditional_annual_vol.name = "Conditional annualised volatility"
 
     params = fitted.params
+    pvals = fitted.pvalues
+    alpha = float(params.get("alpha[1]", np.nan))
     gamma = float(params.get("gamma[1]", np.nan))
+    beta = float(params.get("beta[1]", np.nan))
+
+    # In EGARCH, beta is the AR(1) coefficient of log-variance, so it IS the persistence.
+    # Half-life = days for a log-variance shock to decay by 50%.
+    if np.isfinite(beta) and 0 < beta < 1:
+        half_life = float(np.log(0.5) / np.log(beta))
+    elif np.isfinite(beta) and beta >= 1:
+        half_life = np.inf          # non-stationary: shocks never decay
+    else:
+        half_life = np.nan          # beta <= 0: no meaningful persistence
 
     diagnostics = {
         "Observations": int(fitted.nobs),
@@ -96,9 +108,13 @@ def fit_egarch(
         "AIC": float(fitted.aic),
         "BIC": float(fitted.bic),
         "Omega": float(params.get("omega", np.nan)),
-        "Alpha (shock magnitude)": float(params.get("alpha[1]", np.nan)),
+        "Alpha (shock magnitude)": alpha,
+        "Alpha p-value": float(pvals.get("alpha[1]", np.nan)),
         "Gamma (asymmetry)": gamma,
-        "Beta (volatility persistence)": float(params.get("beta[1]", np.nan)),
+        "Gamma p-value": float(pvals.get("gamma[1]", np.nan)),
+        "Beta (persistence)": beta,
+        "Beta p-value": float(pvals.get("beta[1]", np.nan)),
+        "Half-life (days)": half_life,
         "Degrees of freedom": float(params.get("nu", np.nan)),
         "Last conditional annualised volatility": float(conditional_annual_vol.iloc[-1]),
         "Forecast annualised volatility": float(forecast_annual_vol[-1]),
@@ -112,7 +128,11 @@ def fit_egarch(
         "forecast_horizon": horizon,
         "diagnostics": diagnostics,
         "params": params,
+        "alpha": alpha,
         "gamma": gamma,
+        "beta": beta,
+        "persistence": beta,
+        "half_life": half_life,
         "distribution": distribution,
     }
 
@@ -145,9 +165,21 @@ def portfolio_return_series(
 
 
 def egarch_results_table(results: dict[str, dict]) -> pd.DataFrame:
-    """Create a compact diagnostics table from successful model fits."""
+    """Fit statistics and forecasts only (parameters are in egarch_params_table)."""
     if not results:
         return pd.DataFrame()
-    return pd.DataFrame(
-        {name: item["diagnostics"] for name, item in results.items()}
-    ).T
+    cols = ["Observations", "Log likelihood", "AIC", "BIC", "Degrees of freedom",
+            "Last conditional annualised volatility", "Forecast annualised volatility"]
+    full = pd.DataFrame({name: item["diagnostics"] for name, item in results.items()}).T
+    return full[cols]
+
+
+def egarch_params_table(results: dict[str, dict]) -> pd.DataFrame:
+    """Alpha (shock size), gamma (asymmetry) and beta (persistence), each with its p-value."""
+    if not results:
+        return pd.DataFrame()
+    cols = ["Alpha (shock magnitude)", "Alpha p-value",
+            "Beta (persistence)", "Beta p-value", "Half-life (days)",
+            "Gamma (asymmetry)", "Gamma p-value"]
+    full = pd.DataFrame({name: item["diagnostics"] for name, item in results.items()}).T
+    return full[cols]
