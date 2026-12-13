@@ -7,16 +7,25 @@ Used from app.py:
 
 CVaR(c) is the average loss on the days when the loss is at least as large as VaR(c).
 
-Two estimators:
+Four estimators:
   * parametric (normal, zero mean):  VaR = z * sd,  CVaR = phi(z) / (1 - c) * sd
     Both scale with sqrt(horizon).
   * historical simulation: the empirical quantile / tail mean of portfolio P&L, using
     overlapping h-day sums for horizons longer than one day.
+  * Monte Carlo (Student-t): simulated daily returns from a multivariate Student-t with the
+    sample covariance (zero mean), summed over the horizon. Fat tails, constant volatility.
+  * EGARCH filtered simulation: each stock gets its own EGARCH(1,1,1) volatility process, started
+    from TODAY's conditional volatility. Shocks are resampled standardised residuals (whole days,
+    so correlations and fat tails of the data are kept). Risk reflects the current volatility
+    regime instead of the sample average.
 
 CVaR is homogeneous of degree one in the position vector, so the Euler decomposition holds:
     Component CVaR_i = x_i * dCVaR/dx_i   and   sum_i Component CVaR_i = Portfolio CVaR.
   parametric : Component_i = x_i * k * (S x)_i / sqrt(x'Sx),  k = phi(z)/(1-c) * sqrt(h)
-  historical : Component_i = -x_i * mean(r_i on the portfolio's tail days)
+  scenario methods (historical / Monte Carlo / EGARCH):
+               Component_i = -x_i * mean(r_i on the portfolio's tail scenarios)
+
+The backtest can use the parametric, historical or EGARCH forecaster.
 """
 from __future__ import annotations
 
@@ -36,7 +45,19 @@ DARK_RC = {
     "axes.titlecolor": TEXT, "font.size": 11,
 }
 
-METHODS = {"Parametric (normal)": "parametric", "Historical simulation": "historical"}
+METHODS = {
+    "Parametric (normal)": "parametric",
+    "Historical simulation": "historical",
+    "Monte Carlo (Student-t)": "montecarlo",
+    "EGARCH filtered simulation": "egarch",
+}
+BACKTEST_METHODS = {
+    "Parametric (normal)": "parametric",
+    "Historical simulation": "historical",
+    "EGARCH (conditional volatility)": "egarch",
+}
+METHOD_SHORT = {"parametric": "Parametric", "historical": "Historical",
+                "montecarlo": "Monte Carlo (t)", "egarch": "EGARCH"}
 
 
 # --------------------------------------------------------------------------- #
@@ -59,11 +80,57 @@ def _hist_tail(pnl: np.ndarray, confidence: float):
     return float(-q), float(-pnl[tail].mean()), tail
 
 
+def simulate_student_t(cov_daily: np.ndarray, horizon: int, sims: int, df: float = 5.0,
+                       seed: int = 42, chunk_elems: float = 4e6) -> np.ndarray:
+    """Zero-mean multivariate Student-t, summed over `horizon` days -> (sims, n) horizon returns.
+
+    Each day's shock is Z * sqrt((df - 2) / W) with Z ~ N(0, cov) and W ~ chi-square(df), so the
+    daily covariance equals `cov_daily` exactly while the tails are fatter than normal.
+    One W is shared by all stocks on a given day, which makes the tails move together.
+    """
+    if df <= 2:
+        raise ValueError("Student-t degrees of freedom must be above 2.")
+    n = cov_daily.shape[0]
+    w, V = np.linalg.eigh((cov_daily + cov_daily.T) / 2.0)
+    L = V * np.sqrt(np.clip(w, 0.0, None))              # robust to a non-positive-definite covariance
+    rng = np.random.default_rng(seed)
+    out = np.zeros((sims, n))
+    step = max(100, int(chunk_elems // max(horizon * n, 1)))
+    done = 0
+    while done < sims:
+        c = min(step, sims - done)
+        z = rng.standard_normal((c, horizon, n)) @ L.T
+        x = z * np.sqrt((df - 2.0) / rng.chisquare(df, size=(c, horizon, 1)))
+        out[done:done + c] = np.maximum(x, -0.99).sum(axis=1)
+        done += c
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # CVaR analysis
 # --------------------------------------------------------------------------- #
+def _scenario_risk(R: np.ndarray, x: np.ndarray, confidence: float) -> dict:
+    """VaR, CVaR and the position-level decomposition from a (scenarios x stocks) return matrix."""
+    n = len(x)
+    pnl = R @ x
+    port_var, port_cvar, tail = _hist_tail(pnl, confidence)
+    component = -x * R[tail].mean(axis=0)                # sums exactly to port_cvar
+    return {
+        "var": port_var, "cvar": port_cvar,
+        "marginal": component / x,
+        "component": component,
+        "standalone": np.array([_hist_tail(x[i] * R[:, i], confidence)[1] for i in range(n)]),
+        "incremental": np.array([
+            port_cvar - (_hist_tail(pnl - x[i] * R[:, i], confidence)[1] if n > 1 else 0.0)
+            for i in range(n)
+        ]),
+        "n_obs": int(len(R)),
+    }
+
+
 def risk_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 0.95,
-                  horizon: int = 1, method: str = "parametric") -> dict:
+                  horizon: int = 1, method: str = "parametric", sims: int = 20000,
+                  t_df: float = 5.0, seed: int = 42, egarch_states: dict | None = None) -> dict:
     """Portfolio CVaR (plus VaR for reference) and its decomposition by position.
 
     values = dollar value of each position (x). Returns the table described in the module docstring:
@@ -71,10 +138,14 @@ def risk_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 
       Component CVaR   : x_i * marginal; adds up exactly to Portfolio CVaR
       Incremental CVaR : CVaR(all) - CVaR(all except i)
       Standalone CVaR  : CVaR of the position held alone
+
+    method = parametric | historical | montecarlo | egarch.
+    egarch_states = {ticker: fit_egarch_state(...)}, required for method="egarch".
     """
     tickers = list(values.index)
     x = values.values.astype(float)
     n = len(x)
+    extra = {}
 
     if method == "parametric":
         cov = returns[tickers].cov().values          # daily
@@ -94,25 +165,33 @@ def risk_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 
             for i in range(n)
         ])
         n_obs = len(returns)
-    elif method == "historical":
-        R = returns[tickers]
-        if horizon > 1:
-            R = R.rolling(horizon).sum().dropna()    # overlapping h-day returns
-        R = R.values
-        if len(R) < 50:
-            raise ValueError("Not enough history for a historical-simulation estimate.")
-        pnl = R @ x
-        port_var, port_cvar, tail = _hist_tail(pnl, confidence)
-        component = -x * R[tail].mean(axis=0)        # sums exactly to port_cvar
-        marginal = component / x
-        standalone = np.array([_hist_tail(x[i] * R[:, i], confidence)[1] for i in range(n)])
-        incremental = np.array([
-            port_cvar - (_hist_tail(pnl - x[i] * R[:, i], confidence)[1] if n > 1 else 0.0)
-            for i in range(n)
-        ])
-        n_obs = len(R)
     else:
-        raise ValueError(f"Unknown method: {method}")
+        if method == "historical":
+            R = returns[tickers]
+            if horizon > 1:
+                R = R.rolling(horizon).sum().dropna()    # overlapping h-day returns
+            R = R.values
+            if len(R) < 50:
+                raise ValueError("Not enough history for a historical-simulation estimate.")
+        elif method == "montecarlo":
+            R = simulate_student_t(returns[tickers].cov().values, horizon, int(sims), t_df, seed)
+        elif method == "egarch":
+            if not egarch_states:
+                raise ValueError("EGARCH states are required for the EGARCH method.")
+            from egarch_model import EGARCHSimulator
+            sim = EGARCHSimulator({t: egarch_states[t] for t in tickers})
+            R = sim.simulate(int(sims), horizon, seed=seed)
+            extra["egarch_table"] = pd.DataFrame({
+                "Sample volatility": [egarch_states[t]["sample_vol_annual"] for t in tickers],
+                "EGARCH volatility, next day": [egarch_states[t]["next_vol_annual"] for t in tickers],
+            }, index=tickers).assign(**{"Ratio": lambda d: d.iloc[:, 1] / d.iloc[:, 0]})
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+        s = _scenario_risk(R, x, confidence)
+        port_var, port_cvar = s["var"], s["cvar"]
+        marginal, component = s["marginal"], s["component"]
+        standalone, incremental, n_obs = s["standalone"], s["incremental"], s["n_obs"]
 
     table = pd.DataFrame({
         "Value ($)": x,
@@ -131,6 +210,7 @@ def risk_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 
         "diversification_benefit": float(standalone.sum() - port_cvar),
         "n_obs": int(n_obs),
         "method": method,
+        **extra,
     }
 
 
@@ -138,12 +218,15 @@ def risk_analysis(returns: pd.DataFrame, values: pd.Series, confidence: float = 
 # Backtesting
 # --------------------------------------------------------------------------- #
 def backtest_risk(port_ret: pd.Series, confidence: float = 0.95, window: int = 250,
-                  method: str = "parametric") -> pd.DataFrame:
+                  method: str = "parametric", refit_every: int = 20,
+                  egarch_dist: str = "t") -> pd.DataFrame:
     """Rolling one-day-ahead VaR / CVaR forecasts versus realised portfolio returns.
 
-    The forecast for day t uses only the `window` returns ending at t-1 (no look-ahead).
+    The forecast for day t uses only returns up to t-1 (no look-ahead). For parametric and
+    historical forecasts that is the trailing `window`; for EGARCH the model is re-estimated on the
+    trailing `window` every `refit_every` days and its volatility is updated daily in between.
     Returns a frame indexed by date with realised return, VaR, CVaR (as positive return-losses),
-    the window's root-mean-square volatility, and a breach flag (loss > VaR).
+    the forecast volatility (sigma) and a breach flag (loss > VaR).
     """
     from numpy.lib.stride_tricks import sliding_window_view
     from scipy.stats import norm
@@ -152,21 +235,26 @@ def backtest_risk(port_ret: pd.Series, confidence: float = 0.95, window: int = 2
     if len(r) < window + 60:
         raise ValueError(f"Need at least {window + 60} daily returns for a {window}-day window "
                          f"(have {len(r)}). Shorten the window or lengthen the history.")
-    W = sliding_window_view(r, window)[:-1]          # row i = returns i .. i+window-1, forecasts day i+window
     realised = r[window:]
-    sigma = np.sqrt((W ** 2).mean(axis=1))           # zero-mean volatility, matches the parametric model
 
-    if method == "parametric":
-        z = norm.ppf(confidence)
-        k = norm.pdf(z) / (1.0 - confidence)
-        var, cvar = z * sigma, k * sigma
-    elif method == "historical":
-        q = np.quantile(W, 1.0 - confidence, axis=1)
-        mask = W <= q[:, None]
-        var = -q
-        cvar = -(W * mask).sum(axis=1) / mask.sum(axis=1)
+    if method == "egarch":
+        from egarch_model import egarch_risk_forecast
+        fc = egarch_risk_forecast(r, confidence, window, refit_every, egarch_dist)
+        var, cvar, sigma = fc["var"].to_numpy(), fc["cvar"].to_numpy(), fc["sigma"].to_numpy()
     else:
-        raise ValueError(f"Unknown method: {method}")
+        W = sliding_window_view(r, window)[:-1]      # row i = returns i .. i+window-1, forecasts day i+window
+        sigma = np.sqrt((W ** 2).mean(axis=1))       # zero-mean volatility, matches the parametric model
+        if method == "parametric":
+            z = norm.ppf(confidence)
+            k = norm.pdf(z) / (1.0 - confidence)
+            var, cvar = z * sigma, k * sigma
+        elif method == "historical":
+            q = np.quantile(W, 1.0 - confidence, axis=1)
+            mask = W <= q[:, None]
+            var = -q
+            cvar = -(W * mask).sum(axis=1) / mask.sum(axis=1)
+        else:
+            raise ValueError(f"Unknown backtest method: {method}")
 
     out = pd.DataFrame({"return": realised, "var": var, "cvar": cvar, "sigma": sigma},
                        index=port_ret.index[window:])
@@ -290,23 +378,53 @@ def render_cvar_tab(active: list, returns: pd.DataFrame, values: pd.Series, tota
     total   : total portfolio value
     """
     import streamlit as st
+    from egarch_model import cached_fit_states as cached_states
 
     usd = lambda v: f"-${abs(v):,.0f}" if v < 0 else f"${v:,.0f}"
+
+    @st.cache_data(show_spinner="Running the backtest (EGARCH is re-estimated periodically)...", ttl=3600)
+    def cached_backtest(pr: pd.Series, conf_: float, win: int, meth: str, refit: int, dist: str):
+        return backtest_risk(pr, conf_, win, meth, refit, dist)
 
     st.caption("CVaR (Expected Shortfall) is the average loss on the days when the loss is at least as large "
                "as the VaR threshold. It answers 'how bad is it when it is bad?' and, unlike VaR, it "
                "reflects the shape of the tail and is sub-additive. Positions use your shares and the "
                "price snapshot.")
 
-    c1, c2, c3, _ = st.columns([1.2, 1.2, 1.8, 3])
+    c1, c2, c3, _ = st.columns([1.2, 1.2, 2.2, 2.6])
     conf = c1.selectbox("Confidence level", [0.90, 0.95, 0.975, 0.99], index=1,
                         format_func=lambda c: f"{c:.1%}".replace(".0%", "%"), key="cvar_conf")
     horizon = int(c2.number_input("Horizon (days)", min_value=1, max_value=30, value=1, step=1, key="cvar_h"))
     method_label = c3.selectbox("Method", list(METHODS), key="cvar_method")
     method = METHODS[method_label]
 
+    sims, t_df, egarch_dist = 20000, 5.0, "t"
+    if method in ("montecarlo", "egarch"):
+        m1, m2, m3, _ = st.columns([1.2, 1.2, 2.2, 2.6])
+        sims = int(m1.selectbox("Simulations", [5000, 10000, 20000, 50000], index=2, key="cvar_sims"))
+        if method == "montecarlo":
+            t_df = float(m2.slider("Student-t degrees of freedom", 3, 30, 5, key="cvar_tdf",
+                                   help="Lower = fatter tails. 4-6 is typical for daily stock returns."))
+        else:
+            dist_label = m2.selectbox("EGARCH errors", ["Student-t", "Normal"], key="cvar_egarch_dist")
+            egarch_dist = "t" if dist_label == "Student-t" else "normal"
+
+    states = None
+    if method == "egarch" or st.session_state.get("cvar_compare_all"):
+        states, failures = cached_states(returns[active], egarch_dist)
+        if failures:
+            st.error("EGARCH could not be estimated for: " +
+                     "; ".join(f"{t} ({m})" for t, m in failures.items()) +
+                     ". Choose another method or remove those stocks.")
+            if method == "egarch":
+                return
+            states = None
+
+    def run(meth):
+        return risk_analysis(returns, values, conf, horizon, meth, sims=sims, t_df=t_df, egarch_states=states)
+
     try:
-        rk = risk_analysis(returns, values, conf, horizon, method)
+        rk = run(method)
     except Exception as e:
         st.error(f"Could not compute CVaR: {e}")
         return
@@ -330,9 +448,26 @@ def render_cvar_tab(active: list, returns: pd.DataFrame, values: pd.Series, tota
     if method == "historical":
         note += (f"Based on {rk['n_obs']:,} {'overlapping ' if horizon > 1 else ''}{horizon}-day observations; "
                  "the tail contains only a few of them, so estimates are noisy at high confidence levels.")
+    elif method == "montecarlo":
+        note += (f"Based on {rk['n_obs']:,} simulated {horizon}-day outcomes from a multivariate Student-t "
+                 f"({t_df:.0f} degrees of freedom) with the sample covariance and zero mean. "
+                 "Fat tails, but volatility is held at its historical average.")
+    elif method == "egarch":
+        note += (f"Based on {rk['n_obs']:,} simulated {horizon}-day outcomes. Each stock's volatility follows its own "
+                 "EGARCH model starting from today's level; shocks are resampled standardised residuals, so "
+                 "correlations and fat tails come from the data. Zero drift.")
     else:
         note += "Assumes normally distributed returns with zero mean, which understates fat tails."
     st.caption(note)
+
+    if method == "egarch" and "egarch_table" in rk:
+        with st.expander("Volatility regime: EGARCH vs sample average", expanded=False):
+            st.dataframe(rk["egarch_table"].style.format({"Sample volatility": "{:.1%}",
+                                                          "EGARCH volatility, next day": "{:.1%}",
+                                                          "Ratio": "{:.2f}x"}), width="stretch")
+            st.caption("A ratio above 1 means the stock is in a more volatile stretch than its average, so the "
+                       "EGARCH CVaR will be higher than the historical or parametric figure. Below 1 means calmer "
+                       "than average. Volatility then drifts back toward its long-run level over the horizon.")
 
     cl, cr = st.columns([3, 2])
     with cl:
@@ -351,23 +486,65 @@ def render_cvar_tab(active: list, returns: pd.DataFrame, values: pd.Series, tota
                 "ratio well above that points to fat tails."
             )
 
+    # ------------------------------------------------------------ Compare methods
+    with st.expander("Compare all four methods", expanded=False):
+        st.caption("Same confidence level and horizon, all four estimators side by side. The EGARCH row fits one "
+                   "model per stock the first time (then it is cached).")
+        if st.checkbox("Run comparison", key="cvar_compare_all"):
+            if states is None:
+                states, failures = cached_states(returns[active], egarch_dist)
+            rows = {}
+            for label, m in METHODS.items():
+                try:
+                    r_ = risk_analysis(returns, values, conf, horizon, m, sims=sims, t_df=t_df,
+                                       egarch_states=states if m == "egarch" else None)
+                    rows[label] = {"VaR ($)": r_["portfolio_var"], "CVaR ($)": r_["portfolio_cvar"],
+                                   "CVaR % of value": r_["portfolio_cvar"] / total,
+                                   "CVaR / VaR": r_["portfolio_cvar"] / r_["portfolio_var"]
+                                   if r_["portfolio_var"] > 0 else np.nan}
+                except Exception as e:
+                    rows[label] = {"VaR ($)": np.nan, "CVaR ($)": np.nan, "CVaR % of value": np.nan,
+                                   "CVaR / VaR": np.nan}
+                    st.warning(f"{label}: {e}")
+            st.dataframe(pd.DataFrame(rows).T.style.format(
+                {"VaR ($)": usd, "CVaR ($)": usd, "CVaR % of value": "{:.2%}", "CVaR / VaR": "{:.2f}"},
+                na_rep="n/a"), width="stretch")
+
     # ------------------------------------------------------------------ Backtest
     st.divider()
     st.subheader("Backtest")
-    st.caption("Rolling one-day-ahead forecasts: each day's VaR and CVaR use only the preceding estimation "
-               "window, then are compared with that day's realised portfolio return. The test portfolio "
-               "holds today's weights constant over the whole history (a hypothetical backtest), using the "
-               "confidence level and method chosen above.")
+    st.caption("Rolling one-day-ahead forecasts: each day's VaR and CVaR use only information available "
+               "before that day, then are compared with the day's realised portfolio return. The test portfolio "
+               "holds today's weights constant over the whole history (a hypothetical backtest), at the "
+               "confidence level chosen above.")
+
+    default_bt = {"parametric": 0, "historical": 1, "montecarlo": 0, "egarch": 2}[method]
+    b_c1, b_c2, _ = st.columns([2.2, 2, 3])
+    bt_label = b_c1.selectbox("Backtest forecaster", list(BACKTEST_METHODS), index=default_bt,
+                              key=f"bt_method_{method}")
+    bt_method = BACKTEST_METHODS[bt_label]
+    refit = 20
+    if bt_method == "egarch":
+        refit = int(b_c2.slider("Re-estimate EGARCH every (days)", 5, 60, 20, 5, key="bt_refit",
+                                help="The model is refitted on the trailing window this often; in between its "
+                                     "volatility is updated daily with the realised return."))
 
     max_win = max(60, len(returns) - 120)
-    default_win = int(min(250, max_win))
+    default_win = int(min(500 if bt_method == "egarch" else 250, max_win))
     window = int(st.slider("Estimation window (trading days)", 60, max(max_win, 61), max(default_win, 60),
-                           10, key="bt_window"))
+                           10, key=f"bt_window_{bt_method}"))
+    if bt_method == "egarch" and window < 150:
+        st.info("EGARCH needs at least 150 days of estimation data, so a 150-day window is used.")
+        window = 150
+    elif bt_method == "egarch" and window < 500:
+        st.caption("EGARCH is re-estimated on this window, and its persistence parameter is noisy on short "
+                   "samples, which tends to produce too many breaches. 500 days or more is recommended "
+                   "(raise 'Years of history' in the sidebar if the slider cannot go that high).")
 
     w = (values / values.sum()).reindex(active)
     port_ret = (returns[active] @ w.values).dropna()
     try:
-        bt = backtest_risk(port_ret, conf, window, method)
+        bt = cached_backtest(port_ret, conf, window, bt_method, refit, egarch_dist)
         stt = backtest_stats(bt, conf)
     except Exception as e:
         st.warning(str(e))
@@ -403,8 +580,10 @@ def render_cvar_tab(active: list, returns: pd.DataFrame, values: pd.Series, tota
     if extra:
         st.caption(" ".join(extra))
 
-    st.pyplot(plot_backtest(bt, conf))
+    st.pyplot(plot_backtest(bt, conf, f"Backtest ({bt_label}): realised returns vs VaR / CVaR forecasts"))
     st.caption("A rejection means the model's forecasts disagree with realised outcomes, not that the portfolio "
                "is unsafe. Breach tests have low power at high confidence levels because there are very few "
                "breaches (about 1 in 100 days at 99%). The CVaR test needs at least 5 breaches. "
-               "The backtest uses one-day horizons whatever horizon is chosen above.")
+               "The backtest uses one-day horizons whatever horizon is chosen above. Conditional (EGARCH) "
+               "forecasts typically cluster breaches less than the parametric and historical ones, which "
+               "react slowly to a change in volatility.")
