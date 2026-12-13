@@ -11,6 +11,10 @@ is cached to data/us_tickers.csv so the app still works if the site is briefly u
 
 The command-line version (python app.py) still reads holdings from data/portfolio.csv.
 
+Tabs: MPT analysis, Black-Litterman (black_litterman.py), CVaR & backtest with parametric / historical /
+Monte Carlo / EGARCH estimators (cvar_backtest.py), Stress testing (stress_test.py), Monte Carlo projections
+(monte_carlo.py), Fama-French factor construction (factor_based.py) and EGARCH volatility (egarch_model.py).
+
 Usage:
     streamlit run app.py        # blank portfolio, full US universe, price snapshot (Streamlit >= 1.50)
     python app.py               # CLI using data/portfolio.csv
@@ -725,8 +729,12 @@ def run_streamlit():
 
     y_ret, y_vol, y_sh = res["summary"].loc["Your portfolio"]
 
-    tab_mpt, tab_var, tab_stress, tab_factor, tab_egarch = st.tabs(
-        ["MPT analysis", "CVaR & backtest", "Stress testing", "Factor-based construction", "EGARCH volatility"])
+    # Tabs are shown in this order, but their code below runs in a different order on purpose: the
+    # Black-Litterman tab runs before Monte Carlo (which can use its result), and the factor tab
+    # (which calls st.stop() on errors) runs after everything except EGARCH.
+    tab_mpt, tab_bl, tab_var, tab_stress, tab_mc, tab_factor, tab_egarch = st.tabs(
+        ["MPT analysis", "Black-Litterman", "CVaR & backtest", "Stress testing", "Monte Carlo",
+         "Factor-based construction", "EGARCH volatility"])
 
     # ------------------------------------------------------------------ MPT
     with tab_mpt:
@@ -756,6 +764,25 @@ def run_streamlit():
         st.dataframe(res["corr"].style.background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1).format("{:.2f}"),
                      width="content")
         st.caption("Based on historical returns, which do not predict the future. Not financial advice.")
+
+    # ------------------------------------------------------------ Black-Litterman
+    # Code lives in black_litterman.py. It stores its result in st.session_state["bl_result"], which the
+    # Monte Carlo tab uses as an extra portfolio and as an optional source of expected returns.
+    st.session_state.pop("bl_result", None)
+    with tab_bl:
+        try:
+            from black_litterman import render_black_litterman_tab
+        except Exception as e:
+            st.error(f"Could not load black_litterman.py: {type(e).__name__}: {e}")
+            st.caption(f"App folder: {Path(__file__).parent} | files: "
+                       f"{sorted(p.name for p in Path(__file__).parent.glob('*.py'))}")
+            st.exception(e)
+        else:
+            render_black_litterman_tab(
+                active=active, returns=returns[active], current_weights=weights.reindex(active),
+                values=pd.Series({t: shares[t] * price[t] for t in active}), total=total,
+                rf=rf, min_w=min_w, max_w=max_w, hist_mu=res["mu"],
+            )
 
     # ----------------------------------------------------------- CVaR + backtest
     # Code lives in cvar_backtest.py (CVaR / Expected Shortfall, decomposition, rolling backtest).
@@ -791,6 +818,31 @@ def run_streamlit():
                 rf=rf, max_w=max_w, min_w=min_w, mu=res["mu"], cov=res["cov"],
                 max_sharpe_fn=max_sharpe, label="Your portfolio",
                 factor_weights=(st.session_state.get("factor_result") or {}).get("weights"),
+            )
+
+    # ---------------------------------------------------------- Monte Carlo
+    # Code lives in monte_carlo.py. Compares your portfolio with the optimised ones (and the
+    # Black-Litterman / factor portfolios once they have been computed on their tabs).
+    with tab_mc:
+        try:
+            from monte_carlo import render_monte_carlo_tab
+        except Exception as e:
+            st.error(f"Could not load monte_carlo.py: {type(e).__name__}: {e}")
+            st.caption(f"App folder: {Path(__file__).parent} | files: "
+                       f"{sorted(p.name for p in Path(__file__).parent.glob('*.py'))}")
+            st.exception(e)
+        else:
+            mc_portfolios = {c: res["weights"][c] for c in ["Your portfolio", "Min Variance", "Max Sharpe"]}
+            bl_res, bl_mu = st.session_state.get("bl_result"), None
+            if bl_res and set(bl_res["weights"].index) == set(active):
+                mc_portfolios["Black-Litterman"] = bl_res["weights"]
+                bl_mu = bl_res["mu_total"]
+            fac_res = st.session_state.get("factor_result")
+            if fac_res and set(fac_res["weights"].index) == set(active):
+                mc_portfolios["Factor portfolio"] = fac_res["weights"]
+            render_monte_carlo_tab(
+                active=active, returns=returns[active], portfolios=mc_portfolios, total=total,
+                rf=rf, hist_mu=res["mu"], bl_mu=bl_mu,
             )
 
     # --------------------------------------------------------------- Factor
