@@ -923,7 +923,8 @@ def run_streamlit():
             "Returns are estimated in percentage points internally."
         )
 
-        from egarch_model import fit_egarch, portfolio_return_series, egarch_results_table
+        from egarch_model import (fit_egarch, portfolio_return_series,
+                                  egarch_results_table, egarch_params_table)
 
         eg1, eg2, eg3 = st.columns([1.2, 1.2, 1.5])
         egarch_distribution_label = eg1.selectbox(
@@ -997,6 +998,11 @@ def run_streamlit():
         egarch_failures = st.session_state.get("egarch_failures", {})
         egarch_settings = st.session_state.get("egarch_settings", {})
 
+        # Results saved by an older version of the code lack the alpha/beta keys; ignore them.
+        if egarch_results and not all("beta" in r and "half_life" in r for r in egarch_results.values()):
+            egarch_results = {}
+            st.info("Saved EGARCH results are from an older version. Click **Estimate EGARCH models** again.")
+
         if egarch_failures:
             with st.expander("Models that could not be estimated", expanded=True):
                 for name, message in egarch_failures.items():
@@ -1008,22 +1014,36 @@ def run_streamlit():
                 f"{egarch_settings.get('horizon', 'N/A')}-day forecast."
             )
             diag = egarch_results_table(egarch_results)
-            st.markdown("**Estimation results and volatility forecasts**")
+            st.markdown("**Fit statistics and volatility forecasts**")
             st.dataframe(
                 diag.style.format({
+                    "Observations": "{:,.0f}",
                     "Log likelihood": "{:.2f}",
                     "AIC": "{:.2f}",
                     "BIC": "{:.2f}",
-                    "Omega": "{:.5f}",
-                    "Alpha (shock magnitude)": "{:.4f}",
-                    "Gamma (asymmetry)": "{:.4f}",
-                    "Beta (volatility persistence)": "{:.4f}",
                     "Degrees of freedom": "{:.2f}",
                     "Last conditional annualised volatility": "{:.2%}",
                     "Forecast annualised volatility": "{:.2%}",
                 }),
                 width="stretch",
             )
+
+            st.markdown("**Alpha, beta and persistence**")
+            st.dataframe(
+                egarch_params_table(egarch_results).style.format({
+                    "Alpha (shock magnitude)": "{:.4f}",
+                    "Alpha p-value": "{:.3f}",
+                    "Beta (persistence)": "{:.4f}",
+                    "Beta p-value": "{:.3f}",
+                    "Half-life (days)": "{:.1f}",
+                    "Gamma (asymmetry)": "{:.4f}",
+                    "Gamma p-value": "{:.3f}",
+                }),
+                width="stretch",
+            )
+            st.caption("Beta is the persistence of log-variance. A beta near 1 means volatility "
+                       "shocks fade slowly. Half-life is the number of days for a shock to decay "
+                       "by half. Alpha measures how strongly the size of yesterday's shock moves volatility.")
 
             selected_model = st.selectbox(
                 "Inspect conditional volatility",
@@ -1056,6 +1076,11 @@ def run_streamlit():
                     "Latest conditional annualised volatility",
                     f"{selected_result['conditional_volatility'].iloc[-1]:.2%}",
                 )
+                a_col, b_col = st.columns(2)
+                a_col.metric("Alpha (shock size)", f"{selected_result['alpha']:.4f}")
+                b_col.metric("Beta (persistence)", f"{selected_result['beta']:.4f}")
+                st.metric("Shock half-life", f"{selected_result['half_life']:.1f} days")
+
                 gamma = selected_result["gamma"]
                 if np.isfinite(gamma):
                     st.metric("Asymmetry coefficient (gamma)", f"{gamma:.4f}")
@@ -1065,12 +1090,15 @@ def run_streamlit():
                         st.caption("Positive-shock asymmetry: positive shocks have the larger volatility effect.")
                     else:
                         st.caption("Estimated asymmetry is approximately zero.")
+                if np.isfinite(selected_result["beta"]) and selected_result["beta"] >= 1:
+                    st.warning("Beta ≥ 1: the log-variance process is non-stationary, "
+                               "so shocks never decay and long-horizon forecasts are unreliable.")
 
             with st.expander("EGARCH interpretation and limitations"):
                 st.markdown(
                     "- **Alpha:** response to the magnitude of the previous standardised shock.\n"
                     "- **Gamma:** sign/asymmetry effect. Its sign interpretation follows the model parameterisation shown above.\n"
-                    "- **Beta:** persistence in log conditional variance; values closer to one generally imply slower decay of volatility shocks.\n"
+                    "- **Beta (persistence):** AR(1) coefficient of log conditional variance. Values near one mean slow decay; the half-life is ln(0.5)/ln(beta).\n"
                     "- **Student-t errors:** allow heavier tails than a normal distribution.\n"
                     "- **Forecasts:** multi-day forecasts use simulation. They are conditional on the fitted model and recent data, not guaranteed outcomes.\n"
                     "- **Model risk:** EGARCH does not by itself model cross-asset dependence, jumps, liquidity risk or portfolio tail dependence."
